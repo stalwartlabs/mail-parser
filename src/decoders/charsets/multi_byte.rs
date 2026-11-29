@@ -7,6 +7,9 @@
 use std::borrow::Cow;
 
 #[cfg(feature = "full_encoding")]
+use memchr::memchr_iter;
+
+#[cfg(feature = "full_encoding")]
 use encoding_rs::{
     BIG5, CoderResult, Decoder, EUC_JP, EUC_KR, Encoding, GB18030, GBK, IBM866, ISO_2022_JP,
     REPLACEMENT, SHIFT_JIS, X_MAC_CYRILLIC, X_USER_DEFINED,
@@ -29,6 +32,10 @@ pub(super) enum MultiByte {
 
 #[cfg(feature = "full_encoding")]
 const MIN_ROOM: usize = 16;
+#[cfg(feature = "full_encoding")]
+const ESC: u8 = 0x1b;
+#[cfg(feature = "full_encoding")]
+const DESIGNATION_LEN: usize = 3;
 
 #[cfg(feature = "full_encoding")]
 impl MultiByte {
@@ -48,11 +55,26 @@ impl MultiByte {
         }
     }
 
+    fn without_superseded_designations(self, bytes: &[u8]) -> Option<Vec<u8>> {
+        if self != MultiByte::Iso2022Jp {
+            return None;
+        }
+        let first = memchr_iter(ESC, bytes).find(|&at| superseded_designation_at(bytes, at))?;
+        Some(drop_superseded_designations(bytes, first))
+    }
+
     pub(super) fn decode(self, bytes: &[u8]) -> Cow<'_, str> {
+        if let Some(bytes) = self.without_superseded_designations(bytes) {
+            return Cow::Owned(self.encoding().decode(&bytes).0.into_owned());
+        }
         self.encoding().decode(bytes).0
     }
 
     pub(super) fn decode_checked(self, bytes: &[u8]) -> (Cow<'_, str>, bool) {
+        if let Some(bytes) = self.without_superseded_designations(bytes) {
+            let (text, _, malformed) = self.encoding().decode(&bytes);
+            return (Cow::Owned(text.into_owned()), malformed);
+        }
         let (text, _, malformed) = self.encoding().decode(bytes);
         (text, malformed)
     }
@@ -63,7 +85,12 @@ impl MultiByte {
         {
             out.push_str(ascii);
         } else {
-            decode_with(self.encoding().new_decoder(), bytes, out);
+            let normalized = self.without_superseded_designations(bytes);
+            decode_with(
+                self.encoding().new_decoder(),
+                normalized.as_deref().unwrap_or(bytes),
+                out,
+            );
         }
     }
 
@@ -73,6 +100,8 @@ impl MultiByte {
         {
             return Cow::Borrowed(ascii);
         }
+        let normalized = self.without_superseded_designations(bytes);
+        let bytes = normalized.as_deref().unwrap_or(bytes);
         let mut decoder = self.encoding().new_decoder();
         let mut out = String::with_capacity(
             decoder
@@ -96,6 +125,38 @@ impl MultiByte {
         }
         Cow::Owned(out)
     }
+}
+
+#[cfg(feature = "full_encoding")]
+fn superseded_designation_at(bytes: &[u8], at: usize) -> bool {
+    let is_designation = |bytes: &[u8]| {
+        matches!(
+            bytes,
+            [ESC, b'(', b'B' | b'J' | b'I', ..] | [ESC, b'$', b'@' | b'B', ..]
+        )
+    };
+    bytes
+        .get(at..)
+        .and_then(|rest| rest.split_at_checked(DESIGNATION_LEN))
+        .is_some_and(|(designation, next)| is_designation(designation) && is_designation(next))
+}
+
+#[cfg(feature = "full_encoding")]
+#[cold]
+fn drop_superseded_designations(bytes: &[u8], first: usize) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(bytes.len());
+    normalized.extend_from_slice(bytes.get(..first).unwrap_or_default());
+    let resume = first + DESIGNATION_LEN;
+    let mut copied = resume;
+    for at in memchr_iter(ESC, bytes.get(resume..).unwrap_or_default()) {
+        let at = resume + at;
+        if superseded_designation_at(bytes, at) {
+            normalized.extend_from_slice(bytes.get(copied..at).unwrap_or_default());
+            copied = at + DESIGNATION_LEN;
+        }
+    }
+    normalized.extend_from_slice(bytes.get(copied..).unwrap_or_default());
+    normalized
 }
 
 #[cfg(feature = "full_encoding")]

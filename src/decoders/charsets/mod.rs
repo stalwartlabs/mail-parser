@@ -699,6 +699,43 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full_encoding")]
+    #[test]
+    fn iso_2022_jp_drops_superseded_designations() {
+        let charset = Charset::Iso2022Jp;
+        for (bytes, expected) in [
+            (&b"\x1b$B$\"\x1b(B\x1b$B$$\x1b(B"[..], "\u{3042}\u{3044}"),
+            (b"\x1b$B\x1b(BA\x1b$B$$\x1b(B", "A\u{3044}"),
+            (b"\x1b(B\x1b$B\x1b(J\x1b$B$$\x1b(B", "\u{3044}"),
+            (b"\x1b(B\x1b(B", ""),
+            (b"\x1b$B$\"\x1b(B\x1b$X", "\u{3042}\u{fffd}$X"),
+            (b"a\x1b(B", "a"),
+            (b"\x1b(Ba", "a"),
+        ] {
+            assert_eq!(charset.decode(bytes), expected, "{bytes:?}");
+            assert_eq!(charset.decode_prefix(bytes), expected, "{bytes:?}");
+            let (text, malformed) = charset.decode_checked(bytes);
+            assert_eq!(text, expected, "{bytes:?}");
+            assert_eq!(malformed, expected.contains('\u{fffd}'), "{bytes:?}");
+            let mut out = String::from(">");
+            charset.decode_append(bytes, &mut out);
+            assert_eq!(out.strip_prefix('>'), Some(expected), "{bytes:?}");
+        }
+        for (header, expected) in [
+            (
+                &b"=?ISO-2022-JP?B?GyRCJCIbKEIbJEIkJBsoQg==?="[..],
+                "\u{3042}\u{3044}",
+            ),
+            (b"=?ISO-2022-JP?B?GyRCGyhCQRskQiQkGyhC?=", "A\u{3044}"),
+        ] {
+            assert_eq!(
+                encodify::rfc2047::decode_text(header, decode_append),
+                expected,
+                "{header:?}"
+            );
+        }
+    }
+
     #[test]
     fn decoder_charset() {
         for input in ["gbk", "extended_unix_code_packed_format_for_japanese"] {

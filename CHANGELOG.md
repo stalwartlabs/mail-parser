@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file. This projec
 
 ### Fixed
 - `html_to_text` and HTML previews ran words together across block elements, so `<div>One</div><div>Two</div>` gave `OneTwo`. Block elements such as `<div>`, `<li>`, `<tr>` and `<h1>` now end the line and table cells are separated by a space, while a `<br>` or `<p>` inside `<template>`, `<style>` or `<script>` no longer adds a line break (#172).
+- ISO-2022-JP text with two escape sequences in a row and no characters between them, such as `ESC ( B ESC $ B`, decoded with a U+FFFD. The first, superseded escape sequence is now skipped, so the text decodes cleanly in headers, encoded words and bodies (encodify#3).
 
 ## [1.0.2] - 2026-11-23
 
