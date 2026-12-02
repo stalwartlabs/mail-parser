@@ -590,7 +590,7 @@ impl Parser {
             return;
         };
         let part = ctx.borrow(start..end);
-        if self.attr_charset.is_none() {
+        if self.apostrophes == 1 {
             self.attr_charset = Some(part);
         } else if self.take_budget() {
             let name = ctx.language_name(self.attr_name);
@@ -652,6 +652,24 @@ impl Parser {
         };
         let has_values = self.has_values;
         if self.token.is_none() && !has_values {
+            self.attr_name = None;
+            if self.is_continuation {
+                let encoded = std::mem::take(&mut self.is_encoded_attribute);
+                let charset = self.attr_charset.take().filter(|_| encoded);
+                let position = std::mem::take(&mut self.attr_position);
+                self.is_continuation = false;
+                if position == 0
+                    && let Some(charset) = charset
+                    && self.take_budget()
+                {
+                    ctx.record_continuation(
+                        attr_name,
+                        Key::new(Class::First, 0, Kind::Charset),
+                        charset,
+                    );
+                }
+            }
+            self.reset();
             return;
         }
         let value = match self.token {
@@ -861,7 +879,8 @@ impl FieldCtx<'_> {
         let (head, continuations) = run.split_at(continued);
         let leading = head.iter().filter(|entry| {
             let key = Key::of(entry);
-            key.class() == Class::First && Some(key.index()) == first
+            key.class() == Class::First
+                && (Some(key.index()) == first || (first.is_none() && key.kind() == Kind::Charset))
         });
         text.clear();
         if let Some(index) = first
@@ -1087,5 +1106,52 @@ mod tests {
                 compare(&mutated);
             }
         }
+    }
+
+    #[test]
+    fn rfc2231_extended_parameter_edge_cases() {
+        let parse = |input: &[u8]| {
+            let mut data = MessageData::default();
+            let value = FieldCtx::new(input, &mut data).parse_content_type(0..input.len());
+            resolve(&data, input, value).expect("content type")
+        };
+
+        // RFC 2231 Section 4: charset is optional even when language is present.
+        let (ctype, subtype, params) = parse(b"attachment; filename*='en'caf%C3%A9.txt\r\n");
+        assert_eq!(ctype, "attachment");
+        assert_eq!(subtype, None);
+        assert_eq!(
+            params,
+            vec![
+                ("filename-language".to_string(), "en".to_string()),
+                ("filename".to_string(), "caf\u{e9}.txt".to_string()),
+            ]
+        );
+
+        // Empty RFC 2231 value must reset continuation state so subsequent parameters are not hijacked.
+        let (_, _, params) = parse(b"attachment; filename*=utf-8'en'; size=42\r\n");
+        assert_eq!(
+            params,
+            vec![
+                ("filename-language".to_string(), "en".to_string()),
+                ("size".to_string(), "42".to_string()),
+            ]
+        );
+
+        // Empty unencoded continuation section must also reset continuation state.
+        let (_, _, params) = parse(b"attachment; filename*0=\"\"; size=42\r\n");
+        assert_eq!(params, vec![("size".to_string(), "42".to_string())]);
+
+        // Empty initial continuation section (*0*=) must preserve charset for *1*= and not corrupt next params.
+        let (_, _, params) =
+            parse(b"attachment; filename*0*=iso-8859-1'fr'; filename*1*=%E9.txt; size=7\r\n");
+        assert_eq!(
+            params,
+            vec![
+                ("filename-language".to_string(), "fr".to_string()),
+                ("size".to_string(), "7".to_string()),
+                ("filename".to_string(), "\u{e9}.txt".to_string()),
+            ]
+        );
     }
 }
