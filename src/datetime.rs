@@ -79,7 +79,7 @@ impl DateTime {
                     skip_digits = false;
                 }
                 b'.' if pos == 5 => skip_digits = true,
-                b'-' | b'T' | b':' | b'+' | b'.' => return None,
+                b'-' | b'T' | b't' | b':' | b'+' | b'.' => return None,
                 _ => (),
             }
         }
@@ -292,9 +292,7 @@ mod tests {
 
     #[test]
     fn rfc3339_lower_case_t_and_z() {
-        // RFC 3339 §5.6 allows the "T" and "Z" separators to be written in
-        // lower case. The lower-case variants must parse to the same value as
-        // the upper-case form.
+        // Lower-case "t" and "z" parse like the upper-case forms (RFC 3339 section 5.6).
         let upper = DateTime::parse_rfc3339("2021-11-20T14:22:01Z").expect("valid");
         for input in [
             "2021-11-20t14:22:01Z",
@@ -303,11 +301,14 @@ mod tests {
         ] {
             assert_eq!(DateTime::parse_rfc3339(input), Some(upper), "{input}");
         }
-        // A lower-case "t" separator with an explicit offset round-trips too.
+        // Lower-case "t" with an explicit offset.
         assert_eq!(
             DateTime::parse_rfc3339("2021-11-20t14:22:01-08:00").map(|d| d.to_rfc3339()),
             Some("2021-11-20T14:22:01-08:00".to_string())
         );
+        // A misplaced "t" is rejected like a misplaced "T".
+        assert!(DateTime::parse_rfc3339("2021t11-20T14:22:01Z").is_none());
+        assert!(DateTime::parse_rfc3339("2021-11-20T14:22:01t").is_none());
     }
 
     #[test]
