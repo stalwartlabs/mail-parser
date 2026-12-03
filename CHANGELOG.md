@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [1.0.4] - Unreleased
+## [1.0.4] - 2026-12-03
 
 ### Fixed
 - `DateTime::parse_rfc3339` returned `None` for a date with a lower-case `t` separator, such as `2021-11-20t14:22:01Z`, which RFC 3339 allows (#174).
