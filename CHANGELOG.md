@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file. This projec
 
 ### Fixed
 - A `"` inside an unquoted parameter value opened a quoted string and cut the value short, so `boundary=<"">` gave the boundary `<`. A quote now only opens a quoted string at the start of a value; elsewhere it is kept as written, giving `<"">` (#175).
+- An address with a control character, such as the bare CR in `a@b.example\r@c.example` or a NUL, kept it as part of the address. Such a mailbox now has neither an address nor a display name, and stays in the list so callers can tell an invalid mailbox was there.
+- A comment or folded line inside the domain of an address moved the rest of the domain into the display name, so `a@(x)b.example` gave the address `a@` and `a@b.co(x).uk` gave `a@b.co`. The domain now stays whole, giving `a@b.example` and `a@b.co.uk`.
 
 ## [1.0.4] - 2026-12-03
 

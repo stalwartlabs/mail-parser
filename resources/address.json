@@ -2021,5 +2021,206 @@
         }
       }
     ]
+  },
+  {
+    "header": "victim@bank.example\r@attacker.example\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": null,
+          "address": null
+        }
+      }
+    ]
+  },
+  {
+    "header": "victim@bank.example\u0000@attacker.example, a@b.c\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": null,
+          "address": null
+        }
+      },
+      {
+        "mailbox": {
+          "name": null,
+          "address": "a@b.c"
+        }
+      }
+    ]
+  },
+  {
+    "header": "Victim <victim@bank.example\r@attacker.example>\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": null,
+          "address": null
+        }
+      }
+    ]
+  },
+  {
+    "header": "a@b.c, victim@bank.example@attacker.example\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": null,
+          "address": "a@b.c"
+        }
+      },
+      {
+        "mailbox": {
+          "name": null,
+          "address": null
+        }
+      }
+    ]
+  },
+  {
+    "header": "victim@(x)bank.example, attacker@attacker.example\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": "x",
+          "address": "victim@bank.example"
+        }
+      },
+      {
+        "mailbox": {
+          "name": null,
+          "address": "attacker@attacker.example"
+        }
+      }
+    ]
+  },
+  {
+    "header": "victim@\n bank.example, attacker@attacker.example\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": null,
+          "address": "victim@bank.example"
+        }
+      },
+      {
+        "mailbox": {
+          "name": null,
+          "address": "attacker@attacker.example"
+        }
+      }
+    ]
+  },
+  {
+    "header": "victim@ (x) bank.example\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": "x",
+          "address": "victim@bank.example"
+        }
+      }
+    ]
+  },
+  {
+    "header": "Victim\r <victim@bank.example>\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": "Victim",
+          "address": "victim@bank.example"
+        }
+      }
+    ]
+  },
+  {
+    "header": "victim@bank.co(x).uk, a@b.c\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": "x",
+          "address": "victim@bank.co.uk"
+        }
+      },
+      {
+        "mailbox": {
+          "name": null,
+          "address": "a@b.c"
+        }
+      }
+    ]
+  },
+  {
+    "header": "victim@bank.co (x).uk\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": "x",
+          "address": "victim@bank.co.uk"
+        }
+      }
+    ]
+  },
+  {
+    "header": "victim@bank.co\n .uk\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": null,
+          "address": "victim@bank.co.uk"
+        }
+      }
+    ]
+  },
+  {
+    "header": "victim@bank.co.(x)uk\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": "x",
+          "address": "victim@bank.co.uk"
+        }
+      }
+    ]
+  },
+  {
+    "header": "<a@b.example> .x\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": ".x",
+          "address": "a@b.example"
+        }
+      }
+    ]
+  },
+  {
+    "header": "a@b.example\r\r\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": null,
+          "address": "a@b.example"
+        }
+      }
+    ]
+  },
+  {
+    "header": "a@b.example\r (x), c@d.example\n",
+    "expected": [
+      {
+        "mailbox": {
+          "name": "x",
+          "address": "a@b.example"
+        }
+      },
+      {
+        "mailbox": {
+          "name": null,
+          "address": "c@d.example"
+        }
+      }
+    ]
   }
 ]

@@ -30,6 +30,12 @@ const EVERYWHERE: u8 = IN_NAME | IN_ADDRESS | IN_QUOTE | IN_COMMENT;
 
 static STOPS: [u8; 256] = {
     let mut table = [0; 256];
+    let mut control = 0;
+    while control < 0x20 {
+        table[control] = EVERYWHERE;
+        control += 1;
+    }
+    table[0x7f] = EVERYWHERE;
     table[b'\n' as usize] = EVERYWHERE;
     table[b'\r' as usize] = EVERYWHERE;
     table[b' ' as usize] = EVERYWHERE;
@@ -64,6 +70,36 @@ fn skip_space(bytes: &[u8], mut at: usize) -> usize {
             Some(b'\n') if bytes.get(at + 1).copied().is_some_and(is_blank) => at += 2,
             _ => return at,
         }
+    }
+}
+
+fn is_control(byte: u8) -> bool {
+    (byte < 0x20 && byte != b'\t') || byte == 0x7f
+}
+
+const LANES: u64 = u64::from_le_bytes([0x01; 8]);
+const LANE_HIGH_BITS: u64 = u64::from_le_bytes([0x80; 8]);
+const SPACES: u64 = u64::from_le_bytes([b' '; 8]);
+const DELETES: u64 = u64::from_le_bytes([0x7f; 8]);
+
+fn word_has_control_or_tab(word: &[u8; 8]) -> bool {
+    let word = u64::from_le_bytes(*word);
+    let deletes = word ^ DELETES;
+    let below_space = word.wrapping_sub(SPACES) & !word;
+    let delete = deletes.wrapping_sub(LANES) & !deletes;
+    (below_space | delete) & LANE_HIGH_BITS != 0
+}
+
+fn has_control_or_tab(bytes: &[u8]) -> bool {
+    if let Some(last) = bytes.last_chunk::<8>() {
+        let (words, _) = bytes.as_chunks::<8>();
+        return words.iter().any(word_has_control_or_tab) || word_has_control_or_tab(last);
+    }
+    match (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        (Some(&[a, b, c, d]), Some(&[e, f, g, h])) => {
+            word_has_control_or_tab(&[a, b, c, d, e, f, g, h])
+        }
+        _ => bytes.iter().any(|&byte| byte < b' ' || byte == 0x7f),
     }
 }
 
@@ -177,6 +213,13 @@ impl Item<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MailTail {
+    Closed,
+    Atom,
+    Separator,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum List {
     Name,
     Mail,
@@ -285,6 +328,9 @@ struct Parser<'x> {
     depth: usize,
     token: Option<(usize, usize)>,
     email: bool,
+    mail_tail: MailTail,
+    control_at: Option<usize>,
+    mail_invalid: bool,
     token_start: bool,
     escaped: bool,
     address_quoted: bool,
@@ -312,6 +358,9 @@ impl FieldCtx<'_> {
             depth: 0,
             token: None,
             email: false,
+            mail_tail: MailTail::Closed,
+            control_at: None,
+            mail_invalid: false,
             token_start: true,
             escaped: false,
             address_quoted: false,
@@ -392,7 +441,15 @@ impl<'x> Parser<'x> {
                     }
                     pos += blanks;
                 }
-                b'\r' => pos += 1,
+                b'\r' => {
+                    if self.token.is_some()
+                        && self.control_at.is_none()
+                        && after.first() != Some(&b'\n')
+                    {
+                        self.control_at = Some(pos);
+                    }
+                    pos += 1;
+                }
                 b'\\' if !self.escaped && self.address_quoted && self.state == State::Address => {
                     self.extend(pos, pos + 1);
                     self.escaped = true;
@@ -435,6 +492,7 @@ impl<'x> Parser<'x> {
                     self.address_quoted = false;
                     self.add_token();
                     self.state = State::Name;
+                    self.mail_tail = MailTail::Closed;
                     pos += 1;
                 }
                 b'"' if !self.escaped && self.state == State::Name => {
@@ -446,6 +504,13 @@ impl<'x> Parser<'x> {
                     };
                     match quoted.quoted_local_part_end() {
                         Some(close) => {
+                            if self.control_at.is_none()
+                                && src
+                                    .get(pos..pos + close + 1)
+                                    .is_some_and(|local| local.iter().copied().any(is_control))
+                            {
+                                self.control_at = Some(pos);
+                            }
                             self.extend(pos, pos + close + 1);
                             pos += close + 1;
                         }
@@ -511,6 +576,9 @@ impl<'x> Parser<'x> {
                     item_start = true;
                 }
                 _ => {
+                    if is_control(byte) && self.control_at.is_none() {
+                        self.control_at = Some(pos);
+                    }
                     self.extend(pos, pos + 1);
                     pos += 1;
                 }
@@ -552,17 +620,37 @@ impl<'x> Parser<'x> {
     }
 
     fn add_token(&mut self) {
-        let Some((start, end)) = self.token.take() else {
-            return;
+        if let Some((start, end)) = self.token.take() {
+            self.push_token(start, end);
+        }
+    }
+
+    #[inline(never)]
+    fn push_token(&mut self, start: usize, end: usize) {
+        let control = self.control_at.take().is_some_and(|at| at < end);
+        let continues_mail = match self.mail_tail {
+            MailTail::Closed => false,
+            MailTail::Atom => self.src.get(start) == Some(&b'.'),
+            MailTail::Separator => true,
         };
         let (list, separated) = match self.state {
-            State::Name if !self.email => (List::Name, true),
+            State::Name if !self.email && !continues_mail => (List::Name, true),
             State::Name | State::Address => (List::Mail, false),
             State::Quote => (List::Name, false),
             State::Comment => (List::Comment, true),
         };
         self.flush_word(self.raw.len());
         let space = separated && !mem::take(&mut self.glued) && self.acc(list).count > 0;
+        self.mail_invalid |= control && list == List::Mail;
+        if self.state != State::Comment {
+            self.mail_tail = match list {
+                List::Mail if matches!(self.src.get(end.wrapping_sub(1)), Some(b'@' | b'.')) => {
+                    MailTail::Separator
+                }
+                List::Mail => MailTail::Atom,
+                List::Name | List::Comment => MailTail::Closed,
+            };
+        }
         self.add_piece(
             list,
             Piece {
@@ -707,12 +795,19 @@ impl<'x> Parser<'x> {
         self.mail = Acc::EMPTY;
         self.comment = Acc::EMPTY;
         self.records = 0;
+        self.mail_tail = MailTail::Closed;
+        self.mail_invalid = false;
         self.raw.clear();
         self.text.clear();
     }
 
     fn add_address(&mut self, ctx: &mut FieldCtx<'_>) {
         self.flush_word(self.raw.len());
+        if self.mail_invalid {
+            self.reset_lists();
+            self.push_member(ctx, None, None);
+            return;
+        }
         let name_only = |parser: &Self, pool: &mut String| parser.write_list(pool, List::Name);
         let (name, address) = match (
             self.mail.count > 0,
@@ -769,6 +864,13 @@ impl<'x> Parser<'x> {
             bytes.get(skip_space(bytes, after)),
             None | Some(b',' | b';' | b'\n')
         ) {
+            return None;
+        }
+        if address
+            .as_ref()
+            .and_then(|range| bytes.get(range.clone()))
+            .is_some_and(has_control_or_tab)
+        {
             return None;
         }
         let name = name.map(|range| ctx.borrow(start + range.start..start + range.end));
@@ -857,8 +959,8 @@ pub fn parse_address_detail_part(addr: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_address_detail_part, parse_address_domain, parse_address_local_part,
-        parse_address_user_part,
+        has_control_or_tab, parse_address_detail_part, parse_address_domain,
+        parse_address_local_part, parse_address_user_part,
     };
     use crate::{Address, HeaderForm, HeaderValue, fields::tests::load_tests};
     use serde_json::{Value as Json, json};
@@ -900,11 +1002,30 @@ mod tests {
     #[test]
     fn address_fixtures() {
         let tests = load_tests("address.json");
-        assert_eq!(tests.len(), 141);
+        assert_eq!(tests.len(), 156);
         for (header, expected) in tests {
             assert_eq!(parse(&header), expected, "{header:?}");
             let crlf = header.replace("\r\n", "\n").replace('\n', "\r\n");
             assert_eq!(parse(&crlf), expected, "{crlf:?}");
+        }
+    }
+
+    #[test]
+    fn control_scan_matches_reference() {
+        // The word-at-a-time scan agrees with a byte-by-byte check
+        for filler in [b'a', b' ', 0x21, 0x7e, 0x80, 0xa0, 0xff] {
+            for len in 0..20 {
+                for at in 0..len {
+                    for byte in 0..=u8::MAX {
+                        let mut bytes = vec![filler; len];
+                        if let Some(slot) = bytes.get_mut(at) {
+                            *slot = byte;
+                        }
+                        let expected = bytes.iter().any(|&byte| byte < b' ' || byte == 0x7f);
+                        assert_eq!(has_control_or_tab(&bytes), expected, "{bytes:?}");
+                    }
+                }
+            }
         }
     }
 
