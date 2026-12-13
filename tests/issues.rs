@@ -62,6 +62,21 @@ fn issue_156_boundary_with_suffix() {
 }
 
 #[test]
+fn issue_175_quote_inside_unquoted_boundary() {
+    let raw = b"Content-Type: multipart/mixed; boundary=<\"\">\n\n--<\"\">\nContent-Type: text/plain\n\nHello\n--<x> stays\n--<\"\">--\n";
+    for (raw, eol) in line_endings(raw) {
+        let message = MessageParser::new()
+            .parse(&raw)
+            .expect("the message parses");
+        assert_eq!(message.root_part().boundary(), Some("<\"\">"));
+        assert_eq!(
+            texts(&raw),
+            [(format!("Hello{eol}--<x> stays"), PartFlags::default())]
+        );
+    }
+}
+
+#[test]
 fn issue_156_fallback_is_flagged() {
     for (raw, _) in line_endings(&fixture("156-fallback.eml")) {
         let parts = texts(&raw);

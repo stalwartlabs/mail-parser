@@ -1534,5 +1534,48 @@
         ]
       ]
     }
+  },
+  {
+    "header": "multipart/mixed; boundary=<\"\">\n",
+    "expected": {
+      "c_type": "multipart",
+      "c_subtype": "mixed",
+      "attributes": [
+        [
+          "boundary",
+          "<\"\">"
+        ]
+      ]
+    }
+  },
+  {
+    "header": "multipart/mixed; boundary=abc\"def\"ghi\n",
+    "expected": {
+      "c_type": "multipart",
+      "c_subtype": "mixed",
+      "attributes": [
+        [
+          "boundary",
+          "abc\"def\"ghi"
+        ]
+      ]
+    }
+  },
+  {
+    "header": "multipart/mixed; boundary=<\"x\">; charset=utf-8\n",
+    "expected": {
+      "c_type": "multipart",
+      "c_subtype": "mixed",
+      "attributes": [
+        [
+          "boundary",
+          "<\"x\">"
+        ],
+        [
+          "charset",
+          "utf-8"
+        ]
+      ]
+    }
   }
 ]

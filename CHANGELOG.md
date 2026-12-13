@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.5] - Unreleased
+
+### Fixed
+- A `"` inside an unquoted parameter value opened a quoted string and cut the value short, so `boundary=<"">` gave the boundary `<`. A quote now only opens a quoted string at the start of a value; elsewhere it is kept as written, giving `<"">` (#175).
+
 ## [1.0.4] - 2026-12-03
 
 ### Fixed

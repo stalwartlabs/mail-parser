@@ -377,7 +377,7 @@ impl FieldCtx<'_> {
                             parser.add_attribute(self);
                         }
                         State::AttributeValue => {
-                            if next_is_space && parser.token.is_none() && !parser.has_values {
+                            if next_is_space && parser.is_value_start() {
                                 pos += 1;
                                 parser.is_token_start = true;
                                 continue;
@@ -464,7 +464,7 @@ impl FieldCtx<'_> {
                     _ => (),
                 },
                 b'"' => match parser.state {
-                    State::AttributeValue => {
+                    State::AttributeValue if parser.is_value_start() => {
                         parser.is_token_start = true;
                         parser.state = State::AttributeQuotedValue;
                         continue;
@@ -477,6 +477,7 @@ impl FieldCtx<'_> {
                         }
                         parser.is_escaped = false;
                     }
+                    State::AttributeValue => (),
                     _ => continue,
                 },
                 b'\\' => match parser.state {
@@ -560,6 +561,10 @@ impl Parser {
     fn reset(&mut self) {
         self.token = None;
         self.is_token_start = true;
+    }
+
+    fn is_value_start(&self) -> bool {
+        self.token.is_none() && !self.has_values
     }
 
     fn extend_token(&mut self, index: usize) {
@@ -650,10 +655,10 @@ impl Parser {
         let Some(attr_name) = self.attr_name else {
             return;
         };
-        let has_values = self.has_values;
-        if self.token.is_none() && !has_values {
+        if self.is_value_start() {
             return;
         }
+        let has_values = self.has_values;
         let value = match self.token {
             Some((start, end)) if self.remove_crlf => {
                 self.remove_crlf = false;
