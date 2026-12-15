@@ -10,7 +10,7 @@ use crate::{
     fields::{self, FieldCtx},
     header_name::{self, HeaderId},
     scan::swar::{self, WORD},
-    store::{HeaderEntry, NONE, OTHER_NAME, Str, Value},
+    store::{HeaderEntry, NONE, OTHER_NAME, Str, Value, flag},
 };
 use memchr::memchr2;
 use std::ops::Range;
@@ -50,6 +50,7 @@ pub(super) struct Block {
     pub(super) body: usize,
     terminator: Terminator,
     pub(super) mime: Mime,
+    skipped: bool,
 }
 
 impl Block {
@@ -66,6 +67,20 @@ impl Block {
 
     pub(super) fn has_blank_line(&self) -> bool {
         matches!(self.terminator, Terminator::Blank)
+    }
+
+    pub(super) fn skipped_fields(&self) -> bool {
+        self.skipped
+    }
+
+    pub(super) fn flags(&self) -> u16 {
+        let blank = if self.has_blank_line() {
+            0
+        } else {
+            flag::NO_BLANK_LINE
+        };
+        let limit = if self.skipped { flag::HEADER_LIMIT } else { 0 };
+        blank | limit
     }
 }
 
@@ -154,6 +169,8 @@ fn folded_field(src: &[u8], mut line: usize, field_end: usize) -> Fold {
 impl Builder<'_, '_> {
     pub(super) fn header_block(&mut self, src: &[u8], offset: usize) -> Block {
         let mut mime = Mime::default();
+        let block_end = offset.saturating_add(self.header_limits.block_size);
+        let mut skipped = self.data.header_values() >= self.header_limits.values;
         let mut line = offset;
         loop {
             let rest = src.get(line..).unwrap_or_default();
@@ -162,6 +179,7 @@ impl Builder<'_, '_> {
                     body: src.len(),
                     terminator: Terminator::Eof,
                     mime,
+                    skipped,
                 };
             }
             if self.has_open_boundaries()
@@ -172,6 +190,7 @@ impl Builder<'_, '_> {
                     body: delimiter.line,
                     terminator: Terminator::Delimiter(delimiter),
                     mime,
+                    skipped,
                 };
             }
             let skip = rest.iter().take_while(|&&byte| is_line_space(byte)).count();
@@ -181,6 +200,7 @@ impl Builder<'_, '_> {
                         body: src.len(),
                         terminator: Terminator::Eof,
                         mime,
+                        skipped,
                     };
                 }
                 Some(b'\n') => {
@@ -188,6 +208,7 @@ impl Builder<'_, '_> {
                         body: line + skip + 1,
                         terminator: Terminator::Blank,
                         mime,
+                        skipped,
                     };
                 }
                 Some(_) => {}
@@ -207,6 +228,7 @@ impl Builder<'_, '_> {
                             body,
                             terminator,
                             mime,
+                            skipped,
                         };
                     }
                     Fold::Continue => {
@@ -215,13 +237,20 @@ impl Builder<'_, '_> {
                     }
                 },
             };
-            self.push_header(
-                src,
-                &name,
-                field_start,
-                field_start + name.colon + 1..field_end,
-                &mut mime,
-            );
+            if !skipped
+                && field_end <= block_end
+                && self.data.headers.len() < self.header_limits.fields
+            {
+                self.push_header(
+                    src,
+                    &name,
+                    field_start,
+                    field_start + name.colon + 1..field_end,
+                    &mut mime,
+                );
+            } else {
+                skipped = true;
+            }
             line = field_end;
         }
     }

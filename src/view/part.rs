@@ -215,14 +215,20 @@ impl PartFlags {
     /// message had no part yet; the containers still open all run to the
     /// end of their source.
     pub const LIMIT_REACHED: PartFlags = PartFlags(flag::LIMIT_REACHED as u8);
+    /// A header limit was reached in this part's header block: some of its
+    /// fields were skipped (see [`crate::MessageParser::max_headers`],
+    /// [`crate::MessageParser::max_header_size`] and
+    /// [`crate::MessageParser::max_header_values`]).
+    pub const HEADER_LIMIT: PartFlags = PartFlags(flag::HEADER_LIMIT as u8);
 
-    pub(crate) const NAMES: [(PartFlags, &'static str); 6] = [
+    pub(crate) const NAMES: [(PartFlags, &'static str); 7] = [
         (PartFlags::MISSING_DELIMITER, "missing_delimiter"),
         (PartFlags::FALLBACK_DELIMITER, "fallback_delimiter"),
         (PartFlags::NO_BLANK_LINE, "no_blank_line"),
         (PartFlags::UNTERMINATED, "unterminated"),
         (PartFlags::NESTING_LIMIT, "nesting_limit"),
         (PartFlags::LIMIT_REACHED, "limit_reached"),
+        (PartFlags::HEADER_LIMIT, "header_limit"),
     ];
 }
 

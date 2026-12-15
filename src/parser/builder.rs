@@ -5,7 +5,7 @@
  */
 
 use super::{
-    MessageParser,
+    HeaderLimits, MessageParser,
     classify::{Container, Disposition, Leaf, MimeClass, MimeType},
     delimiter::{Dashed, Delimiter, dashed_boundary},
 };
@@ -220,6 +220,7 @@ pub(super) struct Builder<'p, 'd> {
     max_depth: usize,
     max_parts: usize,
     max_encoded_nesting: u32,
+    pub(super) header_limits: HeaderLimits,
     stopped: bool,
     headers_only: bool,
 }
@@ -259,6 +260,7 @@ impl<'p, 'd> Builder<'p, 'd> {
             max_depth: max_depth as usize,
             max_parts: max_parts as usize,
             max_encoded_nesting,
+            header_limits: conf.header_limits(),
             stopped: false,
             headers_only,
         }
@@ -345,6 +347,7 @@ impl<'p, 'd> Builder<'p, 'd> {
             .get(message as usize)
             .is_none_or(|entry| entry.root == NONE);
         if headers_len == 0
+            && !block.skipped_fields()
             && (block.reaches_eof() || !block.has_blank_line() && !in_multipart && message_empty)
         {
             return self.advance(src, block.delimiter());
@@ -419,11 +422,7 @@ impl<'p, 'd> Builder<'p, 'd> {
             children: Span::default(),
             kind: KindTag::Text,
             encoding: mime.encoding,
-            flags: if block.has_blank_line() {
-                0
-            } else {
-                flag::NO_BLANK_LINE
-            },
+            flags: block.flags(),
         });
         if message_empty && let Some(entry) = self.data.messages.get_mut(message as usize) {
             entry.root = part_id;

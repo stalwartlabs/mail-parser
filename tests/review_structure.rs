@@ -351,7 +351,9 @@ fn source_of_every_message_is_constant_time() {
         raw.extend_from_slice(b"\r\n");
     }
     raw.extend_from_slice(b"--d--\r\n");
-    let parser = MessageParser::new().max_parts(3 * count);
+    let parser = MessageParser::new()
+        .max_parts(3 * count)
+        .max_headers(4 * count);
     let start = Instant::now();
     let message = parser.parse(&raw).expect("the digest parses");
     let parsing = start.elapsed();

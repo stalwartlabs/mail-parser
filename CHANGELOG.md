@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.6] - 2026-12-15
+
+### Added
+- Header limits: `MessageParser::max_headers` (header fields in the whole message, 65,536 by default), `max_header_size` (bytes per header block, 1 MiB by default) and `max_header_values` (addresses, identifiers, list items and parameters in the whole message, 262,144 by default). The fields past a limit are skipped and their part is flagged `PartFlags::HEADER_LIMIT`.
+
+### Fixed
+- A message with a very large number of header fields or addresses made the parser allocate many times its size before the caller could check its header limits. The new header limits bound that memory by default.
+
 ## [1.0.5] - 2026-12-13
 
 ### Fixed

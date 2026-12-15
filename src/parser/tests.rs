@@ -501,6 +501,112 @@ fn depth_and_part_limits() {
     );
 }
 
+fn header_limit_parts(message: &Message<'_>) -> Vec<usize> {
+    message
+        .parts()
+        .enumerate()
+        .filter(|(_, part)| part.flags().contains(PartFlags::HEADER_LIMIT))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+#[test]
+fn header_field_limit() {
+    // Fields past the count limit are skipped and the body is still found
+    let raw = b"Subject: 1\r\nSubject: 2\r\nSubject: 3\r\nSubject: 4\r\n\r\nbody";
+    let message = MessageParser::new()
+        .max_headers(3)
+        .parse(raw)
+        .expect("parses");
+    assert_eq!(message.header_count(), 3);
+    assert_eq!(header_limit_parts(&message), [0]);
+    assert_eq!(message.root_part().raw_body(), b"body");
+
+    let message = MessageParser::new()
+        .max_headers(4)
+        .parse(raw)
+        .expect("parses");
+    assert_eq!(message.header_count(), 4);
+    assert!(header_limit_parts(&message).is_empty());
+
+    // A flood of empty fields stops at the default limit
+    let mut flood = b"A:\n".repeat(70_000);
+    flood.extend_from_slice(b"\nbody");
+    let message = parse(&flood);
+    assert_eq!(message.header_count(), 65_536);
+    assert_eq!(header_limit_parts(&message), [0]);
+    assert_eq!(message.root_part().raw_body(), b"body");
+}
+
+#[test]
+fn header_size_limit() {
+    // A field ending past the block limit and every later field are skipped
+    let raw = b"Subject: a\r\nTo: b@example.com\r\nX: c\r\n\r\nbody";
+    let message = MessageParser::new()
+        .max_header_size(20)
+        .parse(raw)
+        .expect("parses");
+    assert_eq!(message.header_count(), 1);
+    assert_eq!(header_limit_parts(&message), [0]);
+    assert_eq!(message.root_part().raw_body(), b"body");
+
+    let message = MessageParser::new()
+        .max_header_size(37)
+        .parse(raw)
+        .expect("parses");
+    assert_eq!(message.header_count(), 3);
+    assert!(header_limit_parts(&message).is_empty());
+
+    // The limit applies to each header block on its own
+    let raw = concat!(
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n",
+        "--b\r\nX-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\none\r\n",
+        "--b\r\nX: 1\r\n\r\ntwo\r\n",
+        "--b--\r\n"
+    );
+    let message = MessageParser::new()
+        .max_header_size(50)
+        .parse(raw)
+        .expect("parses");
+    assert_eq!(message.parts().len(), 3);
+    assert_eq!(header_limit_parts(&message), [1]);
+    assert_eq!(message.part(2).expect("part").headers().len(), 1);
+}
+
+#[test]
+fn header_value_limit() {
+    // The value count is checked before each header block, so the block that crosses it stays whole
+    let raw = b"To: a@example.com, b@example.com, c@example.com\r\nCc: d@example.com\r\nSubject: x\r\n\r\nbody";
+    let message = MessageParser::new()
+        .max_header_values(2)
+        .parse(raw)
+        .expect("parses");
+    assert_eq!(message.header_count(), 3);
+    let to = message
+        .headers()
+        .value("to")
+        .and_then(|value| value.as_address());
+    assert_eq!(to.map(|list| list.mailboxes().count()), Some(3));
+    assert!(header_limit_parts(&message).is_empty());
+
+    // Once the limit is reached, the header blocks of later parts are skipped
+    let raw = concat!(
+        "Content-Type: multipart/mixed; boundary=b\r\n",
+        "To: a@example.com, b@example.com\r\n\r\n",
+        "--b\r\nContent-Type: text/plain\r\n\r\none\r\n",
+        "--b--\r\n"
+    );
+    let message = MessageParser::new()
+        .max_header_values(2)
+        .parse(raw)
+        .expect("parses");
+    assert_eq!(message.parts().len(), 2);
+    assert_eq!(header_limit_parts(&message), [1]);
+    assert!(message.part(1).expect("part").headers().is_empty());
+
+    assert!(header_limit_parts(&parse(MULTIPART)).is_empty());
+}
+
 #[test]
 fn headers_only() {
     let raw = MULTIPART;

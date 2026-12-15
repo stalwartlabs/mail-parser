@@ -21,6 +21,8 @@ pub struct Limits {
     pub depth: usize,
     pub parts: usize,
     pub encoded: usize,
+    pub headers: usize,
+    pub header_size: usize,
 }
 
 pub fn run(parser: &MessageParser, raw: &[u8], limits: Option<Limits>) {
@@ -481,8 +483,19 @@ fn encoded_depth(nested: MessageRef<'_>) -> usize {
 
 pub fn check_limits(message: &Message<'_>, limits: Limits) {
     assert!(message.parts().len() <= limits.parts, "part limit exceeded");
+    assert!(
+        message.header_count() <= limits.headers,
+        "header limit exceeded"
+    );
     for part in message.parts() {
         assert!(part_depth(part) <= limits.depth, "depth limit exceeded");
+        let start = part.offset_header();
+        assert!(
+            part.headers()
+                .iter()
+                .all(|header| (header.offset_end() - start) as usize <= limits.header_size),
+            "header size limit exceeded"
+        );
     }
     for nested in message.messages() {
         assert!(

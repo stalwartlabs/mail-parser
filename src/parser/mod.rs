@@ -30,6 +30,9 @@ const CONTENT_TRANSFER_ENCODING: u16 = HeaderId::ContentTransferEncoding as u16;
 const DEFAULT_MAX_DEPTH: u32 = 64;
 const DEFAULT_MAX_PARTS: u32 = 10_000;
 const DEFAULT_MAX_ENCODED_NESTING: u32 = 3;
+const DEFAULT_MAX_HEADERS: usize = 65_536;
+const DEFAULT_MAX_HEADER_SIZE: usize = 1 << 20;
+const DEFAULT_MAX_HEADER_VALUES: usize = 1 << 18;
 
 const TEXT: [HeaderId; 5] = [
     HeaderId::Subject,
@@ -128,7 +131,15 @@ pub struct MessageParser {
     max_depth: u32,
     max_parts: u32,
     max_encoded_nesting: u32,
+    header_limits: HeaderLimits,
     kernel: Kernel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeaderLimits {
+    pub(crate) fields: usize,
+    pub(crate) block_size: usize,
+    pub(crate) values: usize,
 }
 
 impl Default for MessageParser {
@@ -141,7 +152,8 @@ impl MessageParser {
     /// A parser with the default header table: every header 0.11 parsed
     /// into a structured value is parsed the same way, every other header is
     /// kept raw. Limits: nesting depth 64, 10,000 parts, 3 levels of
-    /// transfer-encoded nested messages.
+    /// transfer-encoded nested messages, 65,536 header fields, 1 MiB per
+    /// header block and 262,144 header values.
     pub fn new() -> Self {
         MessageParser {
             forms: DEFAULT_FORMS,
@@ -151,6 +163,11 @@ impl MessageParser {
             max_depth: DEFAULT_MAX_DEPTH,
             max_parts: DEFAULT_MAX_PARTS,
             max_encoded_nesting: DEFAULT_MAX_ENCODED_NESTING,
+            header_limits: HeaderLimits {
+                fields: DEFAULT_MAX_HEADERS,
+                block_size: DEFAULT_MAX_HEADER_SIZE,
+                values: DEFAULT_MAX_HEADER_VALUES,
+            },
             kernel: Kernel::best(),
         }
     }
@@ -230,6 +247,35 @@ impl MessageParser {
         self
     }
 
+    /// Maximum number of header fields kept for the whole message, across
+    /// all its parts and nested messages. The fields past the limit are
+    /// skipped, in every later header block too, and each part with a
+    /// skipped field is flagged
+    /// [`PartFlags::HEADER_LIMIT`](crate::PartFlags::HEADER_LIMIT).
+    pub fn max_headers(mut self, fields: usize) -> Self {
+        self.header_limits.fields = fields;
+        self
+    }
+
+    /// Maximum size in bytes of one header block, measured from its start
+    /// to the end of its last field. A field ending past the limit, and
+    /// every later field of that block, is skipped and the part is flagged
+    /// [`PartFlags::HEADER_LIMIT`](crate::PartFlags::HEADER_LIMIT).
+    pub fn max_header_size(mut self, bytes: usize) -> Self {
+        self.header_limits.block_size = bytes;
+        self
+    }
+
+    /// Maximum number of values parsed out of header fields for the whole
+    /// message: addresses and groups, message identifiers, list items,
+    /// parameters and the names of unknown fields. Checked before each
+    /// header block: once reached, the fields of every later block are
+    /// skipped as with [`MessageParser::max_headers`].
+    pub fn max_header_values(mut self, values: usize) -> Self {
+        self.header_limits.values = values;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn kernel(mut self, kernel: Kernel) -> Self {
         self.kernel = kernel;
@@ -306,5 +352,9 @@ impl MessageParser {
 
     pub(crate) fn limits(&self) -> (u32, u32, u32) {
         (self.max_depth, self.max_parts, self.max_encoded_nesting)
+    }
+
+    pub(crate) fn header_limits(&self) -> HeaderLimits {
+        self.header_limits
     }
 }

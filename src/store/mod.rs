@@ -160,6 +160,7 @@ pub(crate) mod flag {
     pub(crate) const UNTERMINATED: u16 = 1 << 3;
     pub(crate) const NESTING_LIMIT: u16 = 1 << 4;
     pub(crate) const LIMIT_REACHED: u16 = 1 << 5;
+    pub(crate) const HEADER_LIMIT: u16 = 1 << 6;
     pub(crate) const MASK: u16 = 0xff;
 }
 
@@ -442,6 +443,10 @@ impl MessageData {
         ]
         .into_iter()
         .sum()
+    }
+
+    pub(crate) fn header_values(&self) -> usize {
+        self.address_items.len() + self.text_items.len() + self.params.len()
     }
 
     pub(crate) fn push_text_item(&mut self, item: Str) -> u32 {

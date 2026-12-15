@@ -21,7 +21,10 @@ fn parse(raw: &[u8]) -> Message<'_> {
 
 fn parse_within_budget<'x>(label: &str, raw: &'x [u8]) -> Message<'x> {
     let started = Instant::now();
-    let message = parse(raw);
+    let message = MessageParser::new()
+        .max_header_size(usize::MAX)
+        .parse(raw)
+        .expect("message");
     let elapsed = started.elapsed();
     assert!(
         elapsed < BUDGET,
