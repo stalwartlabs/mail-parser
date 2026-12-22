@@ -39,8 +39,6 @@ pub struct DateTime {
     pub tz_minute: u8,
 }
 
-const RFC3339_WIDTHS: [u32; 8] = [4, 2, 2, 2, 2, 2, 2, 2];
-
 impl DateTime {
     /// Parses an RFC 5322 date with the header date parser.
     pub fn parse_rfc822(value: &str) -> Option<Self> {
@@ -50,42 +48,75 @@ impl DateTime {
 
     /// Parses an RFC 3339 date.
     pub fn parse_rfc3339(value: &str) -> Option<Self> {
-        let mut pos = 0usize;
-        let mut parts = [0u32; 8];
-        let mut widths = RFC3339_WIDTHS;
-        let mut skip_digits = false;
-        let mut is_plus = true;
-
-        for &ch in value.as_bytes() {
-            match ch {
-                b'0'..=b'9' if !skip_digits => {
-                    let width = widths.get_mut(pos)?;
-                    if *width == 0 {
-                        return None;
-                    }
-                    *width -= 1;
-                    *parts.get_mut(pos)? += (ch - b'0') as u32 * 10u32.pow(*width);
-                }
-                b'-' if pos <= 1 => pos += 1,
-                b'-' if pos == 5 => {
-                    pos += 1;
-                    is_plus = false;
-                    skip_digits = false;
-                }
-                b'T' | b't' if pos == 2 => pos += 1,
-                b':' if matches!(pos, 3 | 4 | 6) => pos += 1,
-                b'+' if pos == 5 => {
-                    pos += 1;
-                    skip_digits = false;
-                }
-                b'.' if pos == 5 => skip_digits = true,
-                b'-' | b'T' | b't' | b':' | b'+' | b'.' => return None,
-                _ => (),
-            }
+        fn digits(bytes: &[u8]) -> Option<u32> {
+            bytes.iter().try_fold(0u32, |value, byte| {
+                byte.is_ascii_digit()
+                    .then_some(value * 10 + u32::from(byte - b'0'))
+            })
         }
 
-        let [year, month, day, hour, minute, second, tz_hour, tz_minute] = parts;
-        (pos >= 5).then_some(DateTime {
+        let bytes = value.as_bytes();
+        // Fixed-width fields: a shorter field is rejected rather than
+        // rescaled into a different value. A space separator is kept
+        // for compatibility, as RFC 3339 section 5.6 allows applications
+        // to agree on one.
+        if bytes.len() < 20
+            || bytes[4] != b'-'
+            || bytes[7] != b'-'
+            || !matches!(bytes[10], b'T' | b't' | b' ')
+            || bytes[13] != b':'
+            || bytes[16] != b':'
+        {
+            return None;
+        }
+        let year = digits(&bytes[0..4])?;
+        let month = digits(&bytes[5..7])?;
+        let day = digits(&bytes[8..10])?;
+        let hour = digits(&bytes[11..13])?;
+        let minute = digits(&bytes[14..16])?;
+        let second = digits(&bytes[17..19])?;
+
+        let mut rest = &bytes[19..];
+        if let Some(fraction) = rest.strip_prefix(b".") {
+            let digits_len = fraction
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if digits_len == 0 {
+                return None;
+            }
+            rest = &fraction[digits_len..];
+        }
+
+        let (tz_before_gmt, tz_hour, tz_minute) = match rest {
+            [b'Z' | b'z'] => (false, 0, 0),
+            [sign @ (b'+' | b'-'), hour @ ..] if hour.len() == 5 && hour[2] == b':' => {
+                (*sign == b'-', digits(&hour[0..2])?, digits(&hour[3..5])?)
+            }
+            _ => return None,
+        };
+
+        let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days_in_month = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap_year => 29,
+            2 => 28,
+            _ => return None,
+        };
+        // The second may be 60 for a leap second (RFC 3339 section 5.6).
+        if day == 0
+            || day > days_in_month
+            || hour > 23
+            || minute > 59
+            || second > 60
+            || tz_hour > 23
+            || tz_minute > 59
+        {
+            return None;
+        }
+
+        Some(DateTime {
             year: year as u16,
             month: month as u8,
             day: day as u8,
@@ -94,7 +125,7 @@ impl DateTime {
             second: second as u8,
             tz_hour: tz_hour as u8,
             tz_minute: tz_minute as u8,
-            tz_before_gmt: !is_plus,
+            tz_before_gmt,
         })
     }
 
@@ -309,6 +340,42 @@ mod tests {
         // A misplaced "t" is rejected like a misplaced "T".
         assert!(DateTime::parse_rfc3339("2021t11-20T14:22:01Z").is_none());
         assert!(DateTime::parse_rfc3339("2021-11-20T14:22:01t").is_none());
+    }
+
+    #[test]
+    fn rfc3339_rejects_truncated_or_out_of_range_fields() {
+        // A field with fewer digits than RFC 3339 requires must not be
+        // rescaled into a different value (e.g. month "1" becoming October).
+        for input in [
+            "202-11-20T14:22:01Z",
+            "2021-1-20T14:22:01Z",
+            "2021-11-2T14:22:01Z",
+            "2021-11-20T4:22:01Z",
+            "2021-11-20T14:2:01Z",
+            "2021-11-20T14:22:1Z",
+            "2021-11-20T14:22:01+8:00",
+            "2021-11-20T14:22:01+08:0",
+            // The time offset is required, and nothing may follow it.
+            "2021-11-20T14:22:01",
+            "2021-11-20T14:22:01+08",
+            "2021-11-20T14:22:01Zjunk",
+            "2021-11-20T14:22:01.Z",
+            // Fields outside their RFC 3339 ranges.
+            "2021-00-20T14:22:01Z",
+            "2021-13-20T14:22:01Z",
+            "2021-11-00T14:22:01Z",
+            "2021-11-31T14:22:01Z",
+            "2021-02-29T14:22:01Z",
+            "2021-11-20T24:22:01Z",
+            "2021-11-20T14:60:01Z",
+            "2021-11-20T14:22:61Z",
+            "2021-11-20T14:22:01+24:00",
+            "2021-11-20T14:22:01+08:60",
+        ] {
+            assert!(DateTime::parse_rfc3339(input).is_none(), "{input}");
+        }
+        // A leap day in a leap year still parses.
+        assert!(DateTime::parse_rfc3339("2020-02-29T14:22:01Z").is_some());
     }
 
     #[test]
