@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.7] - Unreleased
+
+### Fixed
+- `DateTime::parse_rfc3339` read a field with missing digits as a different value, so the month in `2021-1-20T14:22:01Z` became October, and accepted out-of-range fields, days the month does not have and text after the date. It now returns `None` for all of these; a date without a time offset is still accepted (#176).
+
 ## [1.0.6] - 2026-12-15
 
 ### Added

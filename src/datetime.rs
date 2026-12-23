@@ -39,8 +39,6 @@ pub struct DateTime {
     pub tz_minute: u8,
 }
 
-const RFC3339_WIDTHS: [u32; 8] = [4, 2, 2, 2, 2, 2, 2, 2];
-
 impl DateTime {
     /// Parses an RFC 5322 date with the header date parser.
     pub fn parse_rfc822(value: &str) -> Option<Self> {
@@ -48,54 +46,78 @@ impl DateTime {
         date::parse_bytes(bytes.get(first_field(bytes, 0..bytes.len()))?)
     }
 
-    /// Parses an RFC 3339 date.
+    /// Parses an RFC 3339 date. A missing time offset, as in a JSCalendar
+    /// `LocalDateTime`, reads as a zero offset.
     pub fn parse_rfc3339(value: &str) -> Option<Self> {
-        let mut pos = 0usize;
-        let mut parts = [0u32; 8];
-        let mut widths = RFC3339_WIDTHS;
-        let mut skip_digits = false;
-        let mut is_plus = true;
+        let (date_time, mut zone) = value.as_bytes().split_first_chunk::<19>()?;
+        let &[
+            y0,
+            y1,
+            y2,
+            y3,
+            b'-',
+            m0,
+            m1,
+            b'-',
+            d0,
+            d1,
+            b'T' | b't',
+            h0,
+            h1,
+            b':',
+            i0,
+            i1,
+            b':',
+            s0,
+            s1,
+        ] = date_time
+        else {
+            return None;
+        };
 
-        for &ch in value.as_bytes() {
-            match ch {
-                b'0'..=b'9' if !skip_digits => {
-                    let width = widths.get_mut(pos)?;
-                    if *width == 0 {
-                        return None;
-                    }
-                    *width -= 1;
-                    *parts.get_mut(pos)? += (ch - b'0') as u32 * 10u32.pow(*width);
-                }
-                b'-' if pos <= 1 => pos += 1,
-                b'-' if pos == 5 => {
-                    pos += 1;
-                    is_plus = false;
-                    skip_digits = false;
-                }
-                b'T' | b't' if pos == 2 => pos += 1,
-                b':' if matches!(pos, 3 | 4 | 6) => pos += 1,
-                b'+' if pos == 5 => {
-                    pos += 1;
-                    skip_digits = false;
-                }
-                b'.' if pos == 5 => skip_digits = true,
-                b'-' | b'T' | b't' | b':' | b'+' | b'.' => return None,
-                _ => (),
+        if let [b'.', b'0'..=b'9', rest @ ..] = zone {
+            zone = rest;
+            while let [b'0'..=b'9', rest @ ..] = zone {
+                zone = rest;
             }
         }
+        let (tz_before_gmt, tz_hour, tz_minute) = match *zone {
+            [] | [b'Z' | b'z'] => (false, 0, 0),
+            [sign @ (b'+' | b'-'), h0, h1, b':', m0, m1] => {
+                (sign == b'-', two_digits(h0, h1)?, two_digits(m0, m1)?)
+            }
+            _ => return None,
+        };
 
-        let [year, month, day, hour, minute, second, tz_hour, tz_minute] = parts;
-        (pos >= 5).then_some(DateTime {
-            year: year as u16,
-            month: month as u8,
-            day: day as u8,
-            hour: hour as u8,
-            minute: minute as u8,
-            second: second as u8,
-            tz_hour: tz_hour as u8,
-            tz_minute: tz_minute as u8,
-            tz_before_gmt: !is_plus,
-        })
+        let date = DateTime {
+            year: u16::from(two_digits(y0, y1)?) * 100 + u16::from(two_digits(y2, y3)?),
+            month: two_digits(m0, m1)?,
+            day: two_digits(d0, d1)?,
+            hour: two_digits(h0, h1)?,
+            minute: two_digits(i0, i1)?,
+            second: two_digits(s0, s1)?,
+            tz_before_gmt,
+            tz_hour,
+            tz_minute,
+        };
+        let days_in_month = match date.month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if date.year.is_multiple_of(4)
+                && (!date.year.is_multiple_of(100) || date.year.is_multiple_of(400)) =>
+            {
+                29
+            }
+            2 => 28,
+            _ => return None,
+        };
+        ((1..=days_in_month).contains(&date.day)
+            && date.hour <= 23
+            && date.minute <= 59
+            && date.second <= 60
+            && date.tz_hour <= 23
+            && date.tz_minute <= 59)
+            .then_some(date)
     }
 
     fn zone_sign(&self) -> &'static str {
@@ -245,6 +267,10 @@ impl DateTime {
     }
 }
 
+fn two_digits(high: u8, low: u8) -> Option<u8> {
+    (high.is_ascii_digit() && low.is_ascii_digit()).then(|| (high - b'0') * 10 + (low - b'0'))
+}
+
 impl PartialOrd for DateTime {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -309,6 +335,68 @@ mod tests {
         // A misplaced "t" is rejected like a misplaced "T".
         assert!(DateTime::parse_rfc3339("2021t11-20T14:22:01Z").is_none());
         assert!(DateTime::parse_rfc3339("2021-11-20T14:22:01t").is_none());
+    }
+
+    #[test]
+    fn rfc3339_rejects_truncated_or_out_of_range_fields() {
+        for input in [
+            // Fields with too few digits.
+            "202-11-20T14:22:01Z",
+            "2021-1-20T14:22:01Z",
+            "2021-11-2T14:22:01Z",
+            "2021-11-20T4:22:01Z",
+            "2021-11-20T14:2:01Z",
+            "2021-11-20T14:22:1Z",
+            "2021-11-20T14:22:01+8:00",
+            "2021-11-20T14:22:01+08:0",
+            "2021-11-20T14:22:01+08",
+            // Fields padded with something other than a digit.
+            " 202-11-20T14:22:01Z",
+            "2021- 1-20T14:22:01Z",
+            "2021-11-20T14:22:01+ 8:00",
+            // Text after the date or an empty fraction.
+            "2021-11-20T14:22:01Zjunk",
+            "2021-11-20T14:22:01-08:00Z",
+            "2021-11-20T14:22:01.Z",
+            "2021-11-20T14:22:01.",
+            // Fields out of range.
+            "2021-00-20T14:22:01Z",
+            "2021-13-20T14:22:01Z",
+            "2021-11-00T14:22:01Z",
+            "2021-11-31T14:22:01Z",
+            "2021-02-29T14:22:01Z",
+            "1900-02-29T14:22:01Z",
+            "2021-11-20T24:22:01Z",
+            "2021-11-20T14:60:01Z",
+            "2021-11-20T14:22:61Z",
+            "2021-11-20T14:22:01+24:00",
+            "2021-11-20T14:22:01+08:60",
+        ] {
+            assert!(DateTime::parse_rfc3339(input).is_none(), "{input}");
+        }
+        // Leap days and leap seconds are valid.
+        for input in [
+            "2020-02-29T14:22:01Z",
+            "2000-02-29T14:22:01Z",
+            "1990-12-31T23:59:60Z",
+        ] {
+            assert_eq!(
+                DateTime::parse_rfc3339(input).map(|d| d.to_rfc3339()),
+                Some(input.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn rfc3339_without_offset() {
+        // A JSCalendar LocalDateTime has no offset.
+        for input in ["2021-11-20T14:22:01", "2021-11-20T14:22:01.25"] {
+            assert_eq!(
+                DateTime::parse_rfc3339(input),
+                DateTime::parse_rfc3339("2021-11-20T14:22:01Z"),
+                "{input}"
+            );
+        }
     }
 
     #[test]
