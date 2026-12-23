@@ -340,6 +340,12 @@ fn obs_key(letter: u8, bytes: &[u8]) -> ([u8; 3], &[u8]) {
 }
 
 fn obs_zone(key: [u8; 3]) -> i32 {
+    // Zone names are case-insensitive, like the month and day names.
+    let key = [
+        key[0].to_ascii_uppercase(),
+        key[1].to_ascii_uppercase(),
+        key[2].to_ascii_uppercase(),
+    ];
     match &key {
         b"EDT" => -4,
         b"EST" | b"CDT" => -5,
@@ -656,6 +662,25 @@ mod tests {
         );
         assert_eq!(DateTime::parse_rfc822("not a date"), None);
         assert_eq!(DateTime::parse_rfc822(""), None);
+    }
+
+    #[test]
+    fn obsolete_zone_names_are_case_insensitive() {
+        for zone in ["EDT", "EST", "CDT", "CST", "MDT", "MST", "PDT", "PST"] {
+            let upper = parse(&format!("Sat, 30 Jun 2001 10:35:28 {zone}\n"));
+            assert!(upper.is_some_and(|date| date.tz_before_gmt), "{zone}");
+            for variant in [zone.to_lowercase(), {
+                let mut mixed = zone.to_lowercase();
+                mixed.replace_range(..1, &zone[..1]);
+                mixed
+            }] {
+                assert_eq!(
+                    parse(&format!("Sat, 30 Jun 2001 10:35:28 {variant}\n")),
+                    upper,
+                    "{variant}"
+                );
+            }
+        }
     }
 
     const SAMPLES: [&str; 12] = [
