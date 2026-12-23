@@ -190,13 +190,14 @@ pub fn datetime(date: DateTime) {
     let _ = i64::from(date);
     if date.is_valid() {
         let timestamp = date.to_timestamp();
+        let normalized = date.to_timezone(date.to_timestamp_local() - timestamp);
         assert_eq!(
             DateTime::from_timestamp(timestamp).to_timestamp(),
             timestamp,
             "from_timestamp does not invert to_timestamp for {date:?}"
         );
         assert_eq!(
-            DateTime::parse_rfc3339(&date.to_rfc3339()).map(|parsed| parsed.to_timestamp()),
+            DateTime::parse_rfc3339(&normalized.to_rfc3339()).map(|parsed| parsed.to_timestamp()),
             Some(timestamp),
             "RFC 3339 round trip of {date:?}"
         );

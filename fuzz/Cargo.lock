@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "mail-parser"
-version = "1.0.5"
+version = "1.0.7"
 dependencies = [
  "encodify",
  "encoding_rs",
