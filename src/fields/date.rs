@@ -669,11 +669,8 @@ mod tests {
         for zone in ["EDT", "EST", "CDT", "CST", "MDT", "MST", "PDT", "PST"] {
             let upper = parse(&format!("Sat, 30 Jun 2001 10:35:28 {zone}\n"));
             assert!(upper.is_some_and(|date| date.tz_before_gmt), "{zone}");
-            for variant in [zone.to_lowercase(), {
-                let mut mixed = zone.to_lowercase();
-                mixed.replace_range(..1, &zone[..1]);
-                mixed
-            }] {
+            let mixed = format!("{}{}", &zone[..1], zone[1..].to_lowercase());
+            for variant in [zone.to_lowercase(), mixed] {
                 assert_eq!(
                     parse(&format!("Sat, 30 Jun 2001 10:35:28 {variant}\n")),
                     upper,
