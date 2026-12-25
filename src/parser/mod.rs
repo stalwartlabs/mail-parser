@@ -296,15 +296,13 @@ impl MessageParser {
     /// Parses a message that borrows `raw`. Returns `None` when the input
     /// has no header and no blank line, or is 4 GiB or larger.
     pub fn parse<'x>(&self, raw: &'x (impl AsRef<[u8]> + ?Sized)) -> Option<Message<'x>> {
-        let mut message = Message::new(Cow::Borrowed(raw.as_ref()), MessageData::default());
-        self.fill(&mut message, false).then_some(message)
+        self.fill(Cow::Borrowed(raw.as_ref()), MessageData::default(), false)
     }
 
     /// Parses a message and takes ownership of its bytes, giving a
     /// `Message<'static>` that can be moved to another task.
     pub fn parse_owned(&self, raw: Vec<u8>) -> Option<Message<'static>> {
-        let mut message = Message::new(Cow::Owned(raw), MessageData::default());
-        self.fill(&mut message, false).then_some(message)
+        self.fill(Cow::Owned(raw), MessageData::default(), false)
     }
 
     /// Parses only the root header block, for callers that do not need the
@@ -316,8 +314,7 @@ impl MessageParser {
     /// [`crate::MessageRef::has_attachments`] is false, and a root that is
     /// not a multipart is reported by [`crate::MessageRef::other_parts`].
     pub fn parse_headers<'x>(&self, raw: &'x (impl AsRef<[u8]> + ?Sized)) -> Option<Message<'x>> {
-        let mut message = Message::new(Cow::Borrowed(raw.as_ref()), MessageData::default());
-        self.fill(&mut message, true).then_some(message)
+        self.fill(Cow::Borrowed(raw.as_ref()), MessageData::default(), true)
     }
 
     /// Parses a message into the storage held by `buffers`, which a
@@ -333,17 +330,24 @@ impl MessageParser {
         raw: &'x (impl AsRef<[u8]> + ?Sized),
         buffers: &mut MessageBuffers,
     ) -> Option<Message<'x>> {
-        let mut message = Message::new(
-            Cow::Borrowed(raw.as_ref()),
-            std::mem::take(&mut buffers.data),
-        );
-        message.split_mut().1.clear();
-        self.fill(&mut message, false).then_some(message)
+        let mut data = std::mem::take(&mut buffers.data);
+        data.clear();
+        self.fill(Cow::Borrowed(raw.as_ref()), data, false)
     }
 
-    fn fill(&self, message: &mut Message<'_>, headers_only: bool) -> bool {
-        let (raw, data) = message.split_mut();
-        u32::try_from(raw.len()).is_ok() && Builder::new(self, data, headers_only).run(raw)
+    #[inline(always)]
+    fn fill<'x>(
+        &self,
+        raw: Cow<'x, [u8]>,
+        data: MessageData,
+        headers_only: bool,
+    ) -> Option<Message<'x>> {
+        let mut message = Some(Message::new(raw, data));
+        message.take_if(|message| {
+            let (raw, data) = message.split_mut();
+            u32::try_from(raw.len()).is_err() || !Builder::new(self, data, headers_only).run(raw)
+        });
+        message
     }
 
     pub(crate) fn scan_kernel(&self) -> Kernel {

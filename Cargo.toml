@@ -1,7 +1,7 @@
 [package]
 name = "mail-parser"
 description = "Fast and robust e-mail parsing library for Rust"
-version = "1.0.7"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.98"
 authors = [ "Stalwart Labs <hello@stalw.art>"]
@@ -14,10 +14,10 @@ readme = "README.md"
 exclude = ["benches/compare"]
 
 [dependencies]
-hashify = "0.3"
+hashify = "0.3.3"
 memchr = "2.8"
 simdutf8 = "0.1"
-encodify = { version = "1.0" }
+encodify = { version = "1.0.4" }
 encoding_rs = { version = "0.8", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 

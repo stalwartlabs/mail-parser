@@ -11,11 +11,15 @@ use super::decode_entity;
 const COMMENT_OPEN: &[u8] = b"--";
 const COMMENT_CLOSE: &[u8] = b"--";
 const COMMENT_BANG_CLOSE: &[u8] = b"--!";
-const NAMED_TAG: usize = 1;
+const WORD: usize = 8;
+const ONES: u64 = 0x0101_0101_0101_0101;
+const HIGHS: u64 = ONES << 7;
 
 static TEXT_DELIMITERS: [bool; 256] = delimiters(b"<&; \t\r\n");
 static TAG_DELIMITERS: [bool; 256] = delimiters(b"<>/ \t\r\n");
 static ATTRIBUTE_DELIMITERS: [bool; 256] = delimiters(b"<>=");
+static MARKUP_START: [bool; 256] =
+    delimiters(b"/!?abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
 
 const fn delimiters(bytes: &[u8]) -> [bool; 256] {
     let mut table = [false; 256];
@@ -36,6 +40,8 @@ enum Tag {
     Style,
     Script,
     Template,
+    Title,
+    Body,
 }
 
 impl Tag {
@@ -80,6 +86,8 @@ impl Tag {
             "td" => Tag::Cell,
             "th" => Tag::Cell,
             "head" => Tag::Head,
+            "body" => Tag::Body,
+            "title" => Tag::Title,
             "style" => Tag::Style,
             "script" => Tag::Script,
             "template" => Tag::Template,
@@ -88,208 +96,301 @@ impl Tag {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Complete,
-    Preview { limit: usize },
-}
-
 pub(super) fn html_to_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    convert(input, &mut out, Mode::Complete);
+    convert::<false>(input, usize::MAX, &mut out);
     out
 }
 
 pub(crate) fn html_to_text_prefix(input: &str, limit: usize, out: &mut String) -> bool {
-    convert(input, out, Mode::Preview { limit })
+    convert::<true>(input, limit, out)
 }
 
-fn convert(input: &str, out: &mut String, mode: Mode) -> bool {
+fn convert<const PREVIEW: bool>(input: &str, limit: usize, out: &mut String) -> bool {
     let bytes = input.as_bytes();
-    let mut sink = Sink {
+    let mut sink = Sink::<PREVIEW> {
         input,
         bytes,
+        limit,
+        room: limit.saturating_sub(out.len()),
         out,
-        mode,
         pending_start: 0,
         pending_end: 0,
     };
-    let mut in_tag = false;
-    let mut in_head = false;
-    let mut in_style = false;
-    let mut in_script = false;
-    let mut in_template = false;
-    let mut is_token_start = true;
+    let mut hidden = Hidden::default();
     let mut is_after_space = false;
-    let mut is_tag_close = false;
     let mut is_new_line = true;
-    let mut token_start = 0;
-    let mut token_end = 0;
-    let mut tag_token_pos = 0;
     let mut pos = 0;
 
-    loop {
-        let hidden = in_head || in_style || in_script || in_template;
-        if in_tag {
-            if tag_token_pos > NAMED_TAG {
-                pos += run_until(bytes, pos, &ATTRIBUTE_DELIMITERS);
-            } else if !is_token_start {
-                let run = run_until(bytes, pos, &TAG_DELIMITERS);
-                if run > 0 {
-                    pos += run;
-                    token_end = pos - 1;
-                }
+    while let Some((&byte, rest)) = bytes.get(pos..).and_then(<[u8]>::split_first) {
+        if byte == b'<' && (Markup::starts(rest) || hidden.is_beyond_head()) {
+            let Some(markup) = Markup::parse(bytes, pos + 1) else {
+                break;
+            };
+            pos = markup.end;
+            if hidden.is_only_head() && markup.ends_head() {
+                hidden = Hidden::default();
             }
-        } else if hidden {
-            pos = find(bytes, pos, |rest| memchr(b'<', rest));
-        } else {
-            let run = run_until(bytes, pos, &TEXT_DELIMITERS);
-            if run > 0 {
-                if is_token_start {
-                    token_start = pos;
-                    is_token_start = false;
+            match markup.tag {
+                Some(Tag::Head) => {
+                    hidden.set(Tag::Head, markup.is_open);
+                    hidden.set(Tag::Title, false);
                 }
-                pos += run;
-                token_end = pos - 1;
-            }
-        }
-        let Some(&ch) = bytes.get(pos) else {
-            break;
-        };
-        match ch {
-            b'<' => {
-                if !in_tag && !hidden && !is_token_start {
-                    if sink.emit(token_start, token_end + 1, is_after_space && !is_new_line) {
+                Some(Tag::Title) => hidden.set(Tag::Title, markup.is_open && hidden.has(Tag::Head)),
+                Some(tag @ (Tag::Style | Tag::Script | Tag::Template)) => {
+                    hidden.set(tag, markup.is_open)
+                }
+                Some(_) if hidden.any() => (),
+                Some(Tag::Block) if is_new_line => (),
+                Some(Tag::Break | Tag::Block) => {
+                    if sink.newline() {
                         return true;
                     }
                     is_after_space = false;
-                    is_new_line = false;
+                    is_new_line = true;
                 }
-                tag_token_pos = 0;
-                in_tag = true;
-                is_token_start = true;
-                is_tag_close = false;
-                pos += 1;
-                continue;
+                Some(Tag::Cell) => is_after_space = true,
+                Some(Tag::Body) | None => (),
             }
-            b'>' if in_tag => {
-                if tag_token_pos >= NAMED_TAG
-                    && let Some(tag) = bytes.get(token_start..token_end + 1)
-                {
-                    match Tag::parse(tag) {
-                        Some(found @ (Tag::Break | Tag::Block))
-                            if !hidden && (found == Tag::Break || !is_new_line) =>
-                        {
-                            if sink.newline() {
-                                return true;
-                            }
-                            is_after_space = false;
-                            is_new_line = true;
-                        }
-                        Some(Tag::Head) => in_head = !is_tag_close,
-                        Some(Tag::Style) => in_style = !is_tag_close,
-                        Some(Tag::Script) => in_script = !is_tag_close,
-                        Some(Tag::Template) => in_template = !is_tag_close,
-                        Some(Tag::Cell) if !hidden => is_after_space = true,
-                        Some(Tag::Break | Tag::Block | Tag::Cell) | None => {}
-                    }
-                }
-                in_tag = false;
-                is_token_start = true;
-                pos += 1;
-                continue;
+            if hidden.any() {
+                pos = next_markup(bytes, pos);
             }
-            b'=' if in_tag && tag_token_pos > NAMED_TAG => {
-                pos = attribute_value_end(bytes, pos + 1);
-                continue;
-            }
-            b'/' if in_tag => {
-                if tag_token_pos == 0 {
-                    is_tag_close = true;
-                }
-                pos += 1;
-                continue;
-            }
-            b'!' if in_tag
-                && tag_token_pos == 0
-                && bytes.get(pos + 1..pos + 1 + COMMENT_OPEN.len()) == Some(COMMENT_OPEN) =>
-            {
-                let Some(close) = comment_close(bytes, pos + 1) else {
+        } else if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            is_after_space = true;
+            pos += 1;
+        } else {
+            let start = pos;
+            let add_space = is_after_space && !is_new_line;
+            if byte == b'<' {
+                hidden = Hidden::default();
+                if rest.is_empty() {
+                    sink.text(start, start + 1, add_space);
                     break;
-                };
-                in_tag = false;
-                is_token_start = true;
-                pos = close + 1;
-                continue;
+                }
             }
-            b' ' | b'\t' | b'\r' | b'\n' => {
-                if !in_tag && !hidden {
-                    if !is_token_start {
-                        if sink.emit(token_start, token_end + 1, is_after_space && !is_new_line) {
-                            return true;
-                        }
-                        is_new_line = false;
-                    }
+            is_new_line = false;
+            let is_full = if byte == b'&' {
+                pos += 1 + run_until(rest, 0, &TEXT_DELIMITERS);
+                is_after_space = false;
+                if bytes.get(pos) == Some(&b';') {
+                    pos += 1;
+                    sink.entity(start, pos, add_space)
+                } else {
+                    sink.text(start, pos, add_space) && pos < bytes.len()
+                }
+            } else {
+                let window = sink.window(rest);
+                let run = text_run(window);
+                pos += 1 + run;
+                if PREVIEW && run == window.len() {
+                    pos = input.ceil_char_boundary(pos);
+                }
+                is_after_space = bytes.get(pos - 1) == Some(&b' ');
+                let end = pos - usize::from(is_after_space);
+                if let Some(b'\r' | b'\n') = bytes.get(pos) {
                     is_after_space = true;
-                }
-                is_token_start = true;
-                pos += 1;
-                continue;
-            }
-            b'&' if !in_tag && !is_token_start && !in_head => {
-                if in_style || in_script || in_template {
                     pos += 1;
-                    continue;
                 }
-                if sink.emit(token_start, token_end + 1, is_after_space && !is_new_line) {
-                    return true;
-                }
-                is_new_line = false;
-                is_token_start = true;
-                is_after_space = false;
+                sink.text(start, end, add_space)
+            };
+            if is_full {
+                return true;
             }
-            b';' if !in_tag && !is_token_start && !in_head => {
-                if in_style || in_script || in_template {
-                    pos += 1;
-                    continue;
-                }
-                if sink.emit(token_start, pos + 1, is_after_space && !is_new_line) {
-                    return true;
-                }
-                is_token_start = true;
-                is_after_space = false;
-                is_new_line = false;
-                pos += 1;
-                continue;
-            }
-            _ => (),
         }
-        if is_token_start {
-            is_token_start = false;
-            if in_tag {
-                tag_token_pos += 1;
-                if tag_token_pos > NAMED_TAG {
-                    pos += 1;
-                    continue;
-                }
-            }
-            token_start = pos;
-        }
-        token_end = pos;
-        pos += 1;
-    }
-
-    if !in_tag && !is_token_start && !(in_head || in_style || in_script || in_template) {
-        sink.emit(token_start, token_end + 1, is_after_space && !is_new_line);
     }
     sink.flush();
     false
 }
 
-fn find(bytes: &[u8], pos: usize, search: impl Fn(&[u8]) -> Option<usize>) -> usize {
+#[derive(Default, Clone, Copy)]
+struct Hidden(u8);
+
+impl Hidden {
+    #[inline(always)]
+    fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    fn has(self, tag: Tag) -> bool {
+        self.0 & Self::bit(tag) != 0
+    }
+
+    fn is_beyond_head(self) -> bool {
+        self.0 & !Self::bit(Tag::Head) != 0
+    }
+
+    fn is_only_head(self) -> bool {
+        self.0 == Self::bit(Tag::Head)
+    }
+
+    fn set(&mut self, tag: Tag, is_open: bool) {
+        match is_open {
+            true => self.0 |= Self::bit(tag),
+            false => self.0 &= !Self::bit(tag),
+        }
+    }
+
+    const fn bit(tag: Tag) -> u8 {
+        1 << tag as u8
+    }
+}
+
+struct Markup {
+    tag: Option<Tag>,
+    is_open: bool,
+    end: usize,
+}
+
+impl Markup {
+    fn starts(rest: &[u8]) -> bool {
+        rest.first()
+            .is_some_and(|&byte| MARKUP_START[usize::from(byte)])
+    }
+
+    fn ends_head(&self) -> bool {
+        self.is_open
+            && matches!(
+                self.tag,
+                Some(Tag::Body | Tag::Break | Tag::Block | Tag::Cell)
+            )
+    }
+
+    #[inline(always)]
+    fn parse(bytes: &[u8], mut pos: usize) -> Option<Markup> {
+        'tag: loop {
+            let mut markup = Markup {
+                tag: None,
+                is_open: true,
+                end: 0,
+            };
+            loop {
+                match bytes.get(pos)? {
+                    b' ' | b'\t' | b'\r' | b'\n' => (),
+                    b'/' => markup.is_open = false,
+                    b'<' => {
+                        pos += 1;
+                        continue 'tag;
+                    }
+                    b'>' => {
+                        markup.end = pos + 1;
+                        return Some(markup);
+                    }
+                    b'!' if bytes.get(pos + 1..)?.starts_with(COMMENT_OPEN) => {
+                        markup.end = comment_close(bytes, pos + 1)? + 1;
+                        return Some(markup);
+                    }
+                    _ => break,
+                }
+                pos += 1;
+            }
+            let start = pos;
+            let mut end = pos + 1;
+            pos = end;
+            loop {
+                let run = run_until(bytes, pos, &TAG_DELIMITERS);
+                pos += run;
+                if run > 0 {
+                    end = pos;
+                }
+                if *bytes.get(pos)? != b'/' {
+                    break;
+                }
+                pos += 1;
+            }
+            let name = bytes.get(start..end)?;
+            while matches!(bytes.get(pos)?, b' ' | b'\t' | b'\r' | b'\n' | b'/') {
+                pos += 1;
+            }
+            if !matches!(bytes.get(pos)?, b'<' | b'>') {
+                pos += 1;
+            }
+            loop {
+                pos += run_until(bytes, pos, &ATTRIBUTE_DELIMITERS);
+                match bytes.get(pos)? {
+                    b'<' => {
+                        pos += 1;
+                        continue 'tag;
+                    }
+                    b'>' => {
+                        markup.tag = Tag::parse(name);
+                        markup.end = pos + 1;
+                        return Some(markup);
+                    }
+                    _ => pos = attribute_value_end(bytes, pos + 1),
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn text_run(bytes: &[u8]) -> usize {
+    if let Some(b'\t' | b'\r' | b'\n' | b'<' | b'&') = bytes.first() {
+        return 0;
+    }
+    let run = text_run_with::<false>(bytes);
+    match bytes.get(run..) {
+        Some(rest @ [0..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f, ..]) => {
+            run + text_run_with_controls(rest)
+        }
+        _ => run,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn text_run_with_controls(bytes: &[u8]) -> usize {
+    text_run_with::<true>(bytes)
+}
+
+#[inline(always)]
+fn text_run_with<const CONTROLS: bool>(bytes: &[u8]) -> usize {
+    let (words, tail) = bytes.as_chunks::<WORD>();
+    let mut done = 0;
+    let mut spaced = 0;
+    for word in words {
+        let word = u64::from_le_bytes(*word);
+        let spaces = zero_bytes(word ^ (ONES * u64::from(b' ')));
+        let stops = (spaces & ((spaces << 8) | spaced))
+            | zero_bytes(word ^ (ONES * u64::from(b'<')))
+            | zero_bytes(word ^ (ONES * u64::from(b'&')))
+            | match CONTROLS {
+                true => {
+                    zero_bytes(word ^ (ONES * u64::from(b'\t')))
+                        | zero_bytes(word ^ (ONES * u64::from(b'\r')))
+                        | zero_bytes(word ^ (ONES * u64::from(b'\n')))
+                }
+                false => word.wrapping_sub(ONES * u64::from(b' ')) & !word & HIGHS,
+            };
+        if stops != 0 {
+            return done + (stops.trailing_zeros() / u8::BITS) as usize;
+        }
+        spaced = spaces >> (u64::BITS - u8::BITS);
+        done += WORD;
+    }
+    let mut after_space = spaced != 0;
+    done + tail
+        .iter()
+        .take_while(|&&byte| {
+            let is_space = byte == b' ';
+            let is_stop = matches!(byte, b'\t' | b'\r' | b'\n' | b'<' | b'&');
+            let is_text = !is_stop && !(is_space && after_space);
+            after_space = is_space;
+            is_text
+        })
+        .count()
+}
+
+#[inline(always)]
+fn zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(ONES) & !word & HIGHS
+}
+
+#[inline(never)]
+fn next_markup(bytes: &[u8], pos: usize) -> usize {
     bytes
         .get(pos..)
-        .and_then(search)
+        .and_then(|rest| memchr(b'<', rest))
         .map_or(bytes.len(), |offset| pos + offset)
 }
 
@@ -327,30 +428,44 @@ fn comment_close(bytes: &[u8], comment_start: usize) -> Option<usize> {
     }
 }
 
-struct Sink<'x, 'o> {
+struct Sink<'x, 'o, const PREVIEW: bool> {
     input: &'x str,
     bytes: &'x [u8],
     out: &'o mut String,
-    mode: Mode,
+    limit: usize,
+    room: usize,
     pending_start: usize,
     pending_end: usize,
 }
 
-impl Sink<'_, '_> {
-    fn emit(&mut self, start: usize, end: usize, add_space: bool) -> bool {
-        let Some(token) = self.input.get(start..end) else {
-            return false;
-        };
-        if let Some(ch) = decode_entity(token) {
-            self.flush();
-            if add_space {
-                self.out.push(' ');
-            }
-            if ch != '\r' || self.mode == Mode::Complete {
-                self.out.push(ch);
-            }
-            return self.limit_reached();
+impl<const PREVIEW: bool> Sink<'_, '_, PREVIEW> {
+    #[inline(always)]
+    fn window<'r>(&self, rest: &'r [u8]) -> &'r [u8] {
+        match PREVIEW {
+            true => rest.get(..self.room).unwrap_or(rest),
+            false => rest,
         }
+    }
+
+    fn len(&self) -> usize {
+        self.out.len() + (self.pending_end - self.pending_start)
+    }
+
+    fn entity(&mut self, start: usize, end: usize, add_space: bool) -> bool {
+        let Some(ch) = self.input.get(start..end).and_then(decode_entity) else {
+            return self.text(start, end, add_space);
+        };
+        self.flush();
+        if add_space {
+            self.out.push(' ');
+        }
+        if ch != '\r' || !PREVIEW {
+            self.out.push(ch);
+        }
+        self.limit_reached()
+    }
+
+    fn text(&mut self, start: usize, end: usize, add_space: bool) -> bool {
         let span_start = match start.checked_sub(1) {
             Some(space) if add_space && self.bytes.get(space) == Some(&b' ') => space,
             _ if add_space => {
@@ -377,14 +492,19 @@ impl Sink<'_, '_> {
     }
 
     fn limit_reached(&mut self) -> bool {
-        let Mode::Preview { limit } = self.mode else {
+        if !PREVIEW {
             return false;
-        };
-        let reached = self.out.len() + (self.pending_end - self.pending_start) > limit;
-        if reached {
-            self.flush();
         }
-        reached
+        match self.limit.checked_sub(self.len()) {
+            Some(room) => {
+                self.room = room;
+                false
+            }
+            None => {
+                self.flush();
+                true
+            }
+        }
     }
 
     fn flush(&mut self) {
@@ -394,3 +514,6 @@ impl Sink<'_, '_> {
         self.pending_start = self.pending_end;
     }
 }
+
+#[cfg(test)]
+mod tests;

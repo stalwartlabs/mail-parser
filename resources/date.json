@@ -580,8 +580,8 @@
       "hour": 10,
       "minute": 52,
       "second": 37,
-      "tz_before_gmt": false,
-      "tz_hour": 0,
+      "tz_before_gmt": true,
+      "tz_hour": 5,
       "tz_minute": 0
     }
   },
@@ -782,7 +782,7 @@
   {
     "header": "1 Jul 121 10:52:37 +0200",
     "expected": {
-      "year": 121,
+      "year": 2021,
       "month": 7,
       "day": 1,
       "hour": 10,

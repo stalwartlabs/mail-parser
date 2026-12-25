@@ -539,6 +539,30 @@ mod tests {
     }
 
     #[test]
+    fn single_byte_charsets_decode_byte_by_byte() {
+        const ALPHABET: &[u8] = b"abc de \x80\x9f\xa4\xc0\xe9\xff";
+        let mut rng = Rng(0x51b7_ec0d_e000_0001);
+        for charset in ALL {
+            if !matches!(charset.decoder(), super::Decoder::SingleByte(_)) {
+                continue;
+            }
+            for len in [7, 8, 31, 32, 33, 40, 127, 129, 511, 513, 1_500] {
+                for symbols in [8, ALPHABET.len()] {
+                    let bytes: Vec<u8> = (0..len).map(|_| ALPHABET[rng.below(symbols)]).collect();
+                    let expected: String = bytes
+                        .iter()
+                        .map(|&byte| charset.decode(&[byte]).into_owned())
+                        .collect();
+                    assert_eq!(charset.decode(&bytes), expected, "{charset:?} {len}");
+                    let mut out = String::from(">");
+                    charset.decode_append(&bytes, &mut out);
+                    assert_eq!(out.strip_prefix('>'), Some(&*expected), "{charset:?} {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn malformed_charset_sequences() {
         let cases: [(Charset, &[u8], bool); 27] = [
             (Charset::Utf8, b"caf\xc3\xa9", false),

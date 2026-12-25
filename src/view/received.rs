@@ -123,6 +123,7 @@ impl<'m> Received<'m> {
         Received { resolver, entry }
     }
 
+    #[inline]
     fn host(&self, host: HostEntry) -> Option<Host<'m>> {
         match host {
             HostEntry::None => None,
@@ -132,6 +133,7 @@ impl<'m> Received<'m> {
     }
 
     /// Host that sent the message.
+    #[inline]
     pub fn from(&self) -> Option<Host<'m>> {
         self.host(self.entry.from)
     }
@@ -148,11 +150,13 @@ impl<'m> Received<'m> {
     }
 
     /// Host that received the message.
+    #[inline]
     pub fn by(&self) -> Option<Host<'m>> {
         self.host(self.entry.by)
     }
 
     /// The recipient of the `for` clause.
+    #[inline]
     pub fn for_(&self) -> Option<&'m str> {
         self.resolver.opt(self.entry.for_)
     }
@@ -168,11 +172,13 @@ impl<'m> Received<'m> {
     }
 
     /// The TLS cipher suite, when one is named.
+    #[inline]
     pub fn tls_cipher(&self) -> Option<&'m str> {
         self.resolver.opt(self.entry.tls_cipher)
     }
 
     /// The identifier of the `id` clause.
+    #[inline]
     pub fn id(&self) -> Option<&'m str> {
         self.resolver.opt(self.entry.id)
     }
@@ -183,6 +189,7 @@ impl<'m> Received<'m> {
     }
 
     /// The name the sender greeted with (`helo=` in a comment).
+    #[inline]
     pub fn helo(&self) -> Option<Host<'m>> {
         self.host(self.entry.helo)
     }

@@ -12,7 +12,7 @@ mod text;
 
 use std::char::REPLACEMENT_CHARACTER;
 
-use memchr::{memchr_iter, memchr2, memchr3};
+use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
 
 pub use meta::strip_charset_meta;
 pub(crate) use text::html_to_text_prefix;
@@ -20,13 +20,20 @@ pub(crate) use text::html_to_text_prefix;
 const HTML_PREFIX: &str = "<html><body>";
 const HTML_SUFFIX: &str = "</body></html>";
 const LINE_BREAK: &str = "<br/>";
+const C1_REFERENCES: [char; 32] = [
+    '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}', '\u{8f}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}', '\u{178}',
+];
 
 /// Converts HTML to plain text: tags are removed, entities decoded and
 /// white space collapsed; `<br>` becomes a line break, the start and end of
 /// a block element (`<p>`, `<div>`, `<li>`, `<tr>`, `<h1>`, ...) end the
 /// current line unless it is empty, and table cells are separated by a
 /// space; the content of `<head>`, `<style>`, `<script>` and `<template>` is
-/// skipped.
+/// skipped. A `<` that is not followed by a letter, `/`, `!` or `?` starts no
+/// tag and is text.
 pub fn html_to_text(input: &str) -> String {
     text::html_to_text(input)
 }
@@ -55,10 +62,10 @@ pub fn text_to_html(input: &str) -> String {
         bytes.len() + line_breaks * (LINE_BREAK.len() - 1) + HTML_PREFIX.len() + HTML_SUFFIX.len(),
     );
     result.push_str(HTML_PREFIX);
-    let find_common = |from: usize| find(bytes, from, |rest| memchr3(b'\n', b'\r', b'<', rest));
-    let find_rare = |from: usize| find(bytes, from, |rest| memchr2(b'>', b'&', rest));
-    let mut next_common = find_common(0);
-    let mut next_rare = find_rare(0);
+    let mut common = memchr3_iter(b'\n', b'\r', b'<', bytes);
+    let mut rare = memchr2_iter(b'>', b'&', bytes);
+    let mut next_common = common.next();
+    let mut next_rare = rare.next();
     let mut literal_start = 0;
     while let Some(special) = earliest(next_common, next_rare) {
         result.push_str(input.get(literal_start..special).unwrap_or_default());
@@ -71,10 +78,10 @@ pub fn text_to_html(input: &str) -> String {
         });
         literal_start = special + 1;
         if next_common == Some(special) {
-            next_common = find_common(literal_start);
+            next_common = common.next();
         }
         if next_rare == Some(special) {
-            next_rare = find_rare(literal_start);
+            next_rare = rare.next();
         }
     }
     result.push_str(input.get(literal_start..).unwrap_or_default());
@@ -82,18 +89,19 @@ pub fn text_to_html(input: &str) -> String {
     result
 }
 
-fn find(bytes: &[u8], from: usize, search: impl Fn(&[u8]) -> Option<usize>) -> Option<usize> {
-    bytes
-        .get(from..)
-        .and_then(search)
-        .map(|offset| from + offset)
-}
-
 fn earliest(first: Option<usize>, second: Option<usize>) -> Option<usize> {
     match (first, second) {
         (Some(first), Some(second)) => Some(first.min(second)),
         (first, second) => first.or(second),
     }
+}
+
+fn numeric_reference(code: u32) -> char {
+    code.checked_sub(0x80)
+        .and_then(|index| C1_REFERENCES.get(index as usize).copied())
+        .or_else(|| char::from_u32(code))
+        .filter(|&ch| ch != '\0')
+        .unwrap_or(REPLACEMENT_CHARACTER)
 }
 
 fn decode_entity(token: &str) -> Option<char> {
@@ -105,13 +113,13 @@ fn decode_entity(token: &str) -> Option<char> {
         },
         None => entities::lookup(entity.as_bytes()).copied()?,
     };
-    Some(char::from_u32(code).unwrap_or(REPLACEMENT_CHARACTER))
+    Some(numeric_reference(code))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{add_html_token, html_to_text, strip_charset_meta, text_to_html};
-    use crate::fields::tests::load_text_pairs;
+    use crate::{Charset, fields::tests::load_text_pairs};
     use std::borrow::Cow;
 
     #[test]
@@ -140,6 +148,29 @@ mod tests {
             let mut result = String::with_capacity(input.len());
             add_html_token(&mut result, input.as_bytes(), false);
             assert_eq!(result, expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn numeric_references_follow_the_html_standard() {
+        for (input, expected) in [
+            ("it&#146;s", "it\u{2019}s"),
+            ("&#128;&#x80;&#159;", "\u{20ac}\u{20ac}\u{178}"),
+            ("&#129;&#160;", "\u{81}\u{a0}"),
+            ("&#0;&#x0;", "\u{fffd}\u{fffd}"),
+            ("&#xD800;&#x110000;", "\u{fffd}\u{fffd}"),
+        ] {
+            assert_eq!(html_to_text(input), expected, "{input:?}");
+        }
+        for byte in 0x80..=0x9f {
+            let decoded = Charset::Windows1252.decode(&[byte]).into_owned();
+            let expected = match decoded.as_str() {
+                "\u{fffd}" => char::from(byte).to_string(),
+                _ => decoded,
+            };
+            let mut result = String::new();
+            add_html_token(&mut result, format!("&#{byte};").as_bytes(), false);
+            assert_eq!(result, expected, "{byte}");
         }
     }
 

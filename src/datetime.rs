@@ -15,6 +15,9 @@ pub static MONTH: &[&str] = &[
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+const RFC822_LEN: usize = "Thu, 24 Dec 2026 10:20:30 +0100".len();
+const RFC3339_LEN: usize = "2026-12-24T10:20:30+01:00".len();
+
 /// An RFC 5322 date and time with its zone offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -130,47 +133,63 @@ impl DateTime {
 
     /// Formats the date as RFC 5322.
     pub fn to_rfc822(&self) -> String {
-        format!(
-            "{}, {} {} {:04} {:02}:{:02}:{:02} {}{:02}{:02}",
+        let mut out = String::with_capacity(RFC822_LEN);
+        out.push_str(
             DOW.get(self.day_of_week() as usize)
                 .copied()
                 .unwrap_or_default(),
-            self.day,
+        );
+        out.push_str(", ");
+        if self.day < 10 {
+            out.push(digit(self.day));
+        } else {
+            push_two_digits(&mut out, self.day);
+        }
+        out.push(' ');
+        out.push_str(
             MONTH
                 .get(self.month.saturating_sub(1) as usize)
                 .copied()
                 .unwrap_or_default(),
-            self.year,
-            self.hour,
-            self.minute,
-            self.second,
-            self.zone_sign(),
-            self.tz_hour,
-            self.tz_minute
-        )
+        );
+        out.push(' ');
+        push_year(&mut out, self.year);
+        out.push(' ');
+        self.push_time(&mut out);
+        out.push(' ');
+        out.push_str(self.zone_sign());
+        push_two_digits(&mut out, self.tz_hour);
+        push_two_digits(&mut out, self.tz_minute);
+        out
     }
 
     /// Formats the date as RFC 3339.
     pub fn to_rfc3339(&self) -> String {
+        let mut out = String::with_capacity(RFC3339_LEN);
+        push_year(&mut out, self.year);
+        out.push('-');
+        push_two_digits(&mut out, self.month);
+        out.push('-');
+        push_two_digits(&mut out, self.day);
+        out.push('T');
+        self.push_time(&mut out);
         if self.tz_hour != 0 || self.tz_minute != 0 {
-            format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}",
-                self.year,
-                self.month,
-                self.day,
-                self.hour,
-                self.minute,
-                self.second,
-                self.zone_sign(),
-                self.tz_hour,
-                self.tz_minute
-            )
+            out.push_str(self.zone_sign());
+            push_two_digits(&mut out, self.tz_hour);
+            out.push(':');
+            push_two_digits(&mut out, self.tz_minute);
         } else {
-            format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                self.year, self.month, self.day, self.hour, self.minute, self.second,
-            )
+            out.push('Z');
         }
+        out
+    }
+
+    fn push_time(&self, out: &mut String) {
+        push_two_digits(out, self.hour);
+        out.push(':');
+        push_two_digits(out, self.minute);
+        out.push(':');
+        push_two_digits(out, self.second);
     }
 
     /// Whether every field is in range (years 1900 to 3000).
@@ -186,6 +205,7 @@ impl DateTime {
     }
 
     /// Seconds since the Unix epoch, applying the zone offset.
+    #[inline]
     pub fn to_timestamp(&self) -> i64 {
         self.to_timestamp_local()
             + ((self.tz_hour as i64 * 3600 + self.tz_minute as i64 * 60)
@@ -239,7 +259,7 @@ impl DateTime {
 
     /// Day of the week, 0 (Sunday) to 6 (Saturday).
     pub fn day_of_week(&self) -> u8 {
-        (((self.to_timestamp_local() as f64 / 86400.0).floor() as i64 + 4).rem_euclid(7)) as u8
+        (self.to_timestamp_local().div_euclid(86400) + 4).rem_euclid(7) as u8
     }
 
     /// Julian day number.
@@ -265,6 +285,26 @@ impl DateTime {
         dt.tz_minute = ((offset % 3600) / 60) as u8;
         dt
     }
+}
+
+fn digit(value: u8) -> char {
+    char::from(b'0' + value % 10)
+}
+
+fn push_two_digits(out: &mut String, value: u8) {
+    if value >= 100 {
+        out.push(digit(value / 100));
+    }
+    out.push(digit(value / 10));
+    out.push(digit(value));
+}
+
+fn push_year(out: &mut String, year: u16) {
+    if year >= 10000 {
+        out.push(digit((year / 10000) as u8));
+    }
+    push_two_digits(out, (year / 100 % 100) as u8);
+    push_two_digits(out, (year % 100) as u8);
 }
 
 fn two_digits(high: u8, low: u8) -> Option<u8> {
@@ -298,6 +338,94 @@ impl From<DateTime> for i64 {
 #[cfg(test)]
 mod tests {
     use super::DateTime;
+
+    fn formatted(date: &DateTime) -> (String, String) {
+        let sign = if date.tz_before_gmt && (date.tz_hour > 0 || date.tz_minute > 0) {
+            "-"
+        } else {
+            "+"
+        };
+        let day = (date.to_timestamp_local() as f64 / 86400.0).floor() as i64 + 4;
+        let rfc822 = format!(
+            "{}, {} {} {:04} {:02}:{:02}:{:02} {}{:02}{:02}",
+            super::DOW[day.rem_euclid(7) as usize],
+            date.day,
+            super::MONTH
+                .get(date.month.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or_default(),
+            date.year,
+            date.hour,
+            date.minute,
+            date.second,
+            sign,
+            date.tz_hour,
+            date.tz_minute
+        );
+        let mut rfc3339 = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            date.year, date.month, date.day, date.hour, date.minute, date.second
+        );
+        if date.tz_hour != 0 || date.tz_minute != 0 {
+            rfc3339 += &format!("{sign}{:02}:{:02}", date.tz_hour, date.tz_minute);
+        } else {
+            rfc3339.push('Z');
+        }
+        (rfc822, rfc3339)
+    }
+
+    // Every value of every field prints like the `format!` patterns, also out of range.
+    #[test]
+    fn formats_match_the_format_patterns() {
+        let check = |date: DateTime| {
+            let (rfc822, rfc3339) = formatted(&date);
+            assert_eq!(date.to_rfc822(), rfc822, "{date:?}");
+            assert_eq!(date.to_rfc3339(), rfc3339, "{date:?}");
+        };
+        for tz_before_gmt in [false, true] {
+            let date = DateTime {
+                year: 2026,
+                month: 12,
+                day: 24,
+                hour: 10,
+                minute: 20,
+                second: 30,
+                tz_before_gmt,
+                tz_hour: 0,
+                tz_minute: 0,
+            };
+            for year in 0..=u16::MAX {
+                check(DateTime { year, ..date });
+            }
+            for value in 0..=u8::MAX {
+                check(DateTime {
+                    month: value,
+                    ..date
+                });
+                check(DateTime { day: value, ..date });
+                check(DateTime {
+                    hour: value,
+                    ..date
+                });
+                check(DateTime {
+                    minute: value,
+                    ..date
+                });
+                check(DateTime {
+                    second: value,
+                    ..date
+                });
+                check(DateTime {
+                    tz_hour: value,
+                    ..date
+                });
+                check(DateTime {
+                    tz_minute: value,
+                    ..date
+                });
+            }
+        }
+    }
 
     #[test]
     fn rfc3339_round_trip() {

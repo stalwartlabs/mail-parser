@@ -139,7 +139,8 @@ fn split(
             continue;
         }
         let line_start = head.len();
-        append(message, lines.get(copied..line_start));
+        let first = if quotes > 0 { CONTENTS_CAPACITY } else { 0 };
+        append(message, lines.get(copied..line_start), first);
         if quotes > 0 {
             copied = line_start + 1;
             continue;
@@ -157,12 +158,17 @@ fn split(
         copied = line_end;
         offset = line_end;
     }
-    append(message, lines.get(copied..));
+    append(message, lines.get(copied..), CONTENTS_CAPACITY);
     (lines.len(), None)
 }
 
-fn append(message: &mut Option<Message>, bytes: Option<&[u8]>) {
-    if let (Some(message), Some(bytes)) = (message, bytes) {
+fn append(message: &mut Option<Message>, bytes: Option<&[u8]>, first: usize) {
+    if let (Some(message), Some(bytes)) = (message, bytes)
+        && !bytes.is_empty()
+    {
+        if message.contents.capacity() == 0 {
+            message.contents.reserve_exact(bytes.len().max(first));
+        }
         message.contents.extend_from_slice(bytes);
     }
 }
@@ -229,7 +235,7 @@ impl Message {
         Message {
             internal_date,
             from,
-            contents: Vec::with_capacity(CONTENTS_CAPACITY),
+            contents: Vec::new(),
         }
     }
 

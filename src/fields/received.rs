@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
-use super::FieldCtx;
+use super::{FieldCtx, date};
 use crate::{
     DateTime, Greeting, Protocol, TlsVersion,
     store::{HostEntry, ReceivedEntry, Str, Value},
@@ -15,14 +15,16 @@ use std::{
 };
 
 impl FieldCtx<'_> {
+    #[inline(never)]
     pub(crate) fn parse_received(&mut self, value: Range<usize>) -> Value {
-        let entry = Grammar::new(self, value).run();
-        if entry == ReceivedEntry::EMPTY {
-            Value::Empty
-        } else {
-            self.received(entry)
-        }
+        parse_entry(self.src(), value).map_or(Value::Empty, |entry| self.received(entry))
     }
+}
+
+#[inline(never)]
+pub(crate) fn parse_entry(src: &[u8], value: Range<usize>) -> Option<ReceivedEntry> {
+    let entry = Grammar::new(src, value).run();
+    (entry != ReceivedEntry::EMPTY).then_some(entry)
 }
 
 const LOWER_ALPHA: u16 = 1;
@@ -605,63 +607,66 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    #[inline]
     fn next(&mut self, skip_inert: bool) -> Option<Token> {
-        loop {
-            let token = match self.pending.take() {
-                Some(kind) => Token::separator(kind),
-                None => self.scan()?,
-            };
-            if !skip_inert || !token.kind.is_inert() {
-                return Some(token);
-            }
+        match self.pending.take() {
+            Some(kind) if !(skip_inert && kind.is_inert()) => Some(Token::separator(kind)),
+            _ => self.scan(skip_inert),
         }
     }
 
-    fn scan(&mut self) -> Option<Token> {
-        let rest = self.bytes.get(self.pos..).unwrap_or_default();
-        let Some(skip) = rest.iter().position(|&byte| class(byte) != SPACE) else {
-            self.pos = self.bytes.len();
-            return None;
-        };
-        let word = rest.get(skip..).unwrap_or_default();
-        let start = self.pos + skip;
-        let flags = (u8::from(self.comment_depth > 0) * IN_COMMENT)
-            | (u8::from(self.in_bracket) * IN_BRACKET);
-        let in_date = self.in_date;
-        let mut mask = 0;
-        let mut colons = 0;
-        let mut bytes = word.iter();
-        let stop = loop {
-            let Some(&byte) = bytes.next() else {
-                break None;
+    #[inline(never)]
+    fn scan(&mut self, skip_inert: bool) -> Option<Token> {
+        let bytes = self.bytes;
+        let mut start = self.pos;
+        let first = loop {
+            let Some(&byte) = bytes.get(start) else {
+                self.pos = start;
+                return None;
             };
             let class = class(byte);
-            if class & WORD != 0 {
-                mask |= class;
-            } else if class == COLON && !in_date && mask & !HEX_DIGIT == 0 && colons < MAX_COLONS {
-                colons += 1;
-            } else {
-                break Some(byte);
+            if class & WORD != 0 || (class == COLON && !self.in_date) {
+                break class;
+            }
+            start += 1;
+            if class != SPACE
+                && let Some(kind) = self.separator(byte)
+                && !(skip_inert && kind.is_inert())
+            {
+                self.pos = start;
+                return Some(Token::separator(kind));
             }
         };
-        let consumed = word.len() - bytes.as_slice().len();
-        self.pos = start + consumed;
-        let len = match stop {
-            Some(stop) => {
-                if class(stop) != SPACE {
-                    self.consume(stop);
+        let flags = (u8::from(self.comment_depth > 0) * IN_COMMENT)
+            | (u8::from(self.in_bracket) * IN_BRACKET);
+        let mut mask = first;
+        let mut colons = u8::from(first == COLON);
+        let mut end = start + 1;
+        self.pos = loop {
+            let Some(&byte) = bytes.get(end) else {
+                break end;
+            };
+            let class = class(byte);
+            if class & WORD == 0 {
+                if class != COLON
+                    || self.in_date
+                    || mask & !(HEX_DIGIT | COLON) != 0
+                    || colons == MAX_COLONS
+                {
+                    if class != SPACE {
+                        self.pending = self.separator(byte);
+                    }
+                    break end + 1;
                 }
-                consumed - 1
+                colons += 1;
             }
-            None => consumed,
+            mask |= class;
+            end += 1;
         };
-        if len == 0 {
-            return self.pending.take().map(Token::separator);
-        }
-        let text = word.get(..len).unwrap_or_default();
+        let text = bytes.get(start..end).unwrap_or_default();
         Some(Token {
             start: start as u32,
-            end: (start + len) as u32,
+            end: end as u32,
             kind: Kind::of_word(text, mask, colons),
             mask,
             colons,
@@ -669,10 +674,50 @@ impl<'a> Tokenizer<'a> {
         })
     }
 
+    fn fixed_date(&mut self) -> Option<[i64; 7]> {
+        let mut cursor = Cursor {
+            rest: self.bytes.get(self.pos..).unwrap_or_default(),
+        };
+        cursor.skip_space();
+        let (&[ref name @ .., b',', b' '], rest) = cursor.rest.split_first_chunk::<5>()? else {
+            return None;
+        };
+        if !is_day_name(name) {
+            return None;
+        }
+        let (day, rest) = match rest {
+            [tens, units, b' ', rest @ ..] => (digits(&[*tens, *units], 2)?, rest),
+            [units, b' ', rest @ ..] => (digits(&[*units], 1)?, rest),
+            _ => return None,
+        };
+        let (fields, rest) = date::fixed_fields(rest)?;
+        let Kind::Month(month) = Kind::keyword(&fields.month) else {
+            return None;
+        };
+        if rest.first().is_some_and(|&byte| class(byte) & WORD != 0) {
+            return None;
+        }
+        self.pos = self.bytes.len() - rest.len();
+        let zone = i64::from(fields.zone);
+        Some([
+            day,
+            i64::from(month),
+            i64::from(fields.year),
+            i64::from(fields.hour),
+            i64::from(fields.minute),
+            i64::from(fields.second),
+            if fields.tz_before_gmt { -zone } else { zone },
+        ])
+    }
+
     fn canonical_date(&mut self) -> Option<[i64; 7]> {
         if !self.in_date {
             return None;
         }
+        self.fixed_date().or_else(|| self.spaced_date())
+    }
+
+    fn spaced_date(&mut self) -> Option<[i64; 7]> {
         let mut cursor = Cursor {
             rest: self.bytes.get(self.pos..).unwrap_or_default(),
         };
@@ -696,8 +741,9 @@ impl<'a> Tokenizer<'a> {
         Some([day, i64::from(month), year, hour, minute, second, zone])
     }
 
-    fn consume(&mut self, byte: u8) {
-        let kind = match byte {
+    #[inline]
+    fn separator(&mut self, byte: u8) -> Option<Kind> {
+        Some(match byte {
             b'(' => {
                 if !self.in_quote {
                     self.comment_depth = self.comment_depth.saturating_add(1);
@@ -738,9 +784,8 @@ impl<'a> Tokenizer<'a> {
             b'/' => Kind::Slash,
             b',' => Kind::Comma,
             b':' => Kind::Colon,
-            _ => return,
-        };
-        self.pending = Some(kind);
+            _ => return None,
+        })
     }
 }
 
@@ -813,6 +858,8 @@ enum State {
     Date,
 }
 
+const ZONE_PART: usize = 6;
+
 struct DateParts {
     parts: [i64; 7],
     len: usize,
@@ -833,21 +880,16 @@ impl DateParts {
         }
         let (zone, is_plus) = match zone {
             UNSET => (0, false),
-            zone if zone < 0 => (zone.wrapping_abs(), false),
-            zone => (zone, true),
+            zone => (zone.unsigned_abs(), zone >= 0),
         };
         Some(DateTime {
-            year: match year {
-                0..=49 => year + 2000,
-                50..=99 => year + 1900,
-                _ => year,
-            } as u16,
-            month: month as u8,
-            day: day as u8,
-            hour: hour as u8,
-            minute: minute as u8,
-            second: second as u8,
-            tz_hour: (zone / 100) as u8,
+            year: u16::try_from(date::full_year(u32::try_from(year).ok()?)).ok()?,
+            month: u8::try_from(month).ok()?,
+            day: u8::try_from(day).ok()?,
+            hour: u8::try_from(hour).ok()?,
+            minute: u8::try_from(minute).ok()?,
+            second: u8::try_from(second).ok()?,
+            tz_hour: u8::try_from(zone / 100).ok()?,
             tz_minute: (zone % 100) as u8,
             tz_before_gmt: !is_plus,
         })
@@ -884,8 +926,8 @@ impl Expect {
     }
 }
 
-struct Grammar<'c, 'a> {
-    ctx: &'c FieldCtx<'a>,
+struct Grammar<'a> {
+    src: &'a [u8],
     bytes: &'a [u8],
     base: usize,
     tokens: Tokenizer<'a>,
@@ -895,12 +937,12 @@ struct Grammar<'c, 'a> {
     date: DateParts,
 }
 
-impl<'c, 'a> Grammar<'c, 'a> {
-    fn new(ctx: &'c FieldCtx<'a>, value: Range<usize>) -> Self {
-        let bytes = ctx.bytes(value.clone());
+impl<'a> Grammar<'a> {
+    fn new(src: &'a [u8], value: Range<usize>) -> Self {
+        let bytes = src.get(value.clone()).unwrap_or_default();
         let bytes = bytes.get(..MAX_VALUE).unwrap_or(bytes);
         Grammar {
-            ctx,
+            src,
             bytes,
             base: value.start,
             tokens: Tokenizer::new(bytes),
@@ -1034,6 +1076,14 @@ impl<'c, 'a> Grammar<'c, 'a> {
                     self.date.push(value);
                     return;
                 }
+                if !in_comment
+                    && self.date.len == ZONE_PART
+                    && let Some(&key) = token.text(self.bytes).as_array()
+                    && let hours @ ..0 = date::obs_zone(key)
+                {
+                    self.date.push(i64::from(100 * hours));
+                    return;
+                }
             }
             State::Other => (),
         }
@@ -1050,9 +1100,7 @@ impl<'c, 'a> Grammar<'c, 'a> {
     }
 
     fn text(&self, range: Range<usize>) -> Str {
-        self.ctx
-            .try_borrow(self.base + range.start..self.base + range.end)
-            .unwrap_or(Str::EMPTY)
+        Str::borrow(self.src, self.base + range.start..self.base + range.end).unwrap_or(Str::EMPTY)
     }
 }
 
@@ -1156,6 +1204,37 @@ mod tests {
         );
     }
 
+    // A separator right after a keyword ends the clause, unless the clause skips it.
+    #[test]
+    fn separator_after_a_keyword() {
+        for (header, expected) in [
+            ("by(x.example) with SMTP\n", json!({ "with": "SMTP" })),
+            ("by (x.example) with SMTP\n", json!({ "with": "SMTP" })),
+            (
+                "by[x.example] with SMTP\n",
+                json!({ "by": { "Name": "x.example" }, "with": "SMTP" }),
+            ),
+        ] {
+            assert_eq!(parse(header.as_bytes()), expected, "{header:?}");
+        }
+    }
+
+    // A word holds at most seven colons.
+    #[test]
+    fn colons_in_a_word() {
+        for (id, expected) in [
+            ("1:2:3:4:5:6:7", "1:2:3:4:5:6:7"),
+            ("1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8"),
+            ("1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8"),
+        ] {
+            assert_eq!(
+                parse(format!("id {id}\n").as_bytes()),
+                json!({ "id": expected }),
+                "{id:?}"
+            );
+        }
+    }
+
     #[test]
     fn ipv4_matches_std() {
         const GROUPS: [&str; 22] = [
@@ -1195,6 +1274,157 @@ mod tests {
             let upper = keyword.to_ascii_uppercase();
             assert_eq!(super::Kind::keyword(&upper), kind, "{upper:?}");
         }
+    }
+
+    // The fixed layout reader only accepts dates that the token reader reads the same way.
+    #[test]
+    fn fixed_dates_match_the_token_reader() {
+        const BYTES: &[u8] = b"0159:;,+-( )\t\r\nXajJNn.@/\"\xff";
+        let read = |text: &[u8]| {
+            let mut fixed = super::Tokenizer::new(text);
+            let parts = fixed.fixed_date();
+            if parts.is_some() {
+                let mut spaced = super::Tokenizer::new(text);
+                assert_eq!(
+                    (parts, fixed.pos),
+                    (spaced.spaced_date(), spaced.pos),
+                    "{:?}",
+                    String::from_utf8_lossy(text)
+                );
+            }
+            parts.is_some()
+        };
+        for text in [
+            "Thu, 24 Dec 2026 10:20:30 +0130",
+            " \r\n\tfri, 1 may 0026 00:00:00 -0800 (PST)\r\n",
+            "SUN, 03 JAN 1999 23:59:60 -9999;x",
+        ] {
+            assert!(read(text.as_bytes()), "{text:?}");
+            for pos in 0..text.len() {
+                for &byte in BYTES {
+                    let mut changed = text.as_bytes().to_vec();
+                    changed[pos] = byte;
+                    read(&changed);
+                    changed.insert(pos, byte);
+                    read(&changed);
+                }
+                read(&text.as_bytes()[..pos]);
+            }
+        }
+        assert!(!read(b"Thu, 24 Xan 2026 10:20:30 +0130"));
+        assert!(!read(b"Thu, 24 Dec 2026 10:20:30 +01301"));
+    }
+
+    fn date(text: &str) -> Option<String> {
+        HeaderForm::Received
+            .parse(format!("by x; {text}\n").as_bytes())
+            .value()
+            .as_received()
+            .and_then(|received| received.date())
+            .map(|date| date.to_rfc3339())
+    }
+
+    fn mixed_case(zone: &str) -> String {
+        let (first, rest) = zone.split_at(1);
+        first.to_string() + &rest.to_ascii_lowercase()
+    }
+
+    // The zone names of RFC 5322 section 4.3, in any case, give their offset, except inside a comment.
+    #[test]
+    fn named_zones() {
+        for (zone, expected) in [
+            ("EST", "-05:00"),
+            ("EDT", "-04:00"),
+            ("CST", "-06:00"),
+            ("CDT", "-05:00"),
+            ("MST", "-07:00"),
+            ("MDT", "-06:00"),
+            ("PST", "-08:00"),
+            ("PDT", "-07:00"),
+        ] {
+            for (day, zone) in [
+                ("", zone.to_string()),
+                ("Thu, ", zone.to_ascii_lowercase()),
+                ("", mixed_case(zone)),
+            ] {
+                assert_eq!(
+                    date(&format!("{day}24 Dec 2026 10:00:00 {zone}")),
+                    Some(format!("2026-12-24T10:00:00{expected}")),
+                    "{zone}"
+                );
+            }
+            assert_eq!(
+                date(&format!("Thu, 24 Dec 2026 10:00:00 +0100 ({zone})")),
+                Some("2026-12-24T10:00:00+01:00".to_string())
+            );
+            assert_eq!(
+                date(&format!("Thu, 24 Dec 2026 10:00:00 ({zone})")),
+                date("Thu, 24 Dec 2026 10:00:00")
+            );
+        }
+        for zone in ["GMT", "UT", "UTC", "Z"] {
+            assert_eq!(
+                date(&format!("Thu, 24 Dec 2026 10:00:00 {zone}")),
+                date("Thu, 24 Dec 2026 10:00:00")
+            );
+        }
+    }
+
+    // RFC 5322 section 4.3: years of two and three digits.
+    #[test]
+    fn short_years() {
+        for (year, expected) in [
+            ("26", "2026"),
+            ("99", "1999"),
+            ("126", "2026"),
+            ("1000", "1000"),
+        ] {
+            for zone in ["+0000", "+0000 (UTC)"] {
+                assert_eq!(
+                    date(&format!("Thu, 24 Dec {year} 10:00:00 {zone}")),
+                    Some(format!("{expected}-12-24T10:00:00Z")),
+                    "{year}"
+                );
+            }
+        }
+    }
+
+    // A number too large for its field gives no date. Smaller ones are kept as they are.
+    #[test]
+    fn numbers_out_of_range() {
+        for (text, is_kept) in [
+            ("Thu, 255 Dec 2026 10:20:30 +0000", true),
+            ("Thu, 256 Dec 2026 10:20:30 +0000", false),
+            ("24 255 2026 10:20:30 +0000", true),
+            ("24 256 2026 10:20:30 +0000", false),
+            ("Thu, 24 Dec 2026 10:255:30 +0000", true),
+            ("Thu, 24 Dec 2026 10:256:30 +0000", false),
+            ("Thu, 24 Dec 2026 10:20:75 +0000", true),
+            ("Thu, 24 Dec 2026 10:20:255 +0000", true),
+            ("Thu, 24 Dec 2026 10:20:256 +0000", false),
+            ("Thu, 24 Dec 2026 10:20:300 +0000", false),
+            ("Thu, 24 Dec 2026 10:20:30 +9999", true),
+            ("Thu, 24 Dec 2026 10:20:30 +25599", true),
+            ("Thu, 24 Dec 2026 10:20:30 -25599", true),
+            ("Thu, 24 Dec 2026 10:20:30 +25600", false),
+            ("Thu, 24 Dec 2026 10:20:30 -25600", false),
+        ] {
+            assert_eq!(date(text).is_some(), is_kept, "{text:?}");
+        }
+    }
+
+    // An hour above 255 gives no date instead of a wrapped hour.
+    #[test]
+    fn hour_out_of_range() {
+        assert_eq!(date("Thu, 24 Dec 2026 266:00:00 +0000"), None);
+        assert_eq!(date("Thu, 24 Dec 2026 256:00:00 +0000"), None);
+    }
+
+    // A year above 65535 gives no date instead of a wrapped year.
+    #[test]
+    fn year_out_of_range() {
+        assert_eq!(date("Thu, 24 Dec 67562 10:00:00 +0000"), None);
+        assert_eq!(date("Thu, 24 Dec 65536 10:00:00 +0000"), None);
     }
 
     #[test]

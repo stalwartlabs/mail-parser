@@ -8,7 +8,7 @@ use super::{AddressList, ContentType, Received, Resolver};
 use crate::{
     DateTime, HeaderForm, HeaderName, ParsedValue,
     header_name::{self, HeaderId, HeaderKey},
-    store::{HeaderEntry, MessageData, NONE, OTHER_NAME, Str, Value},
+    store::{HeaderEntry, MessageData, NONE, OTHER_NAME, ReceivedAt, ReceivedEntry, Str, Value},
     thread_name,
 };
 use std::{borrow::Cow, fmt, iter::FusedIterator, slice};
@@ -602,7 +602,7 @@ impl<'m> Header<'m> {
 }
 
 impl<'m> HeaderValue<'m> {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn new(resolver: Resolver<'m>, data: &'m MessageData, value: Value) -> Self {
         match value {
             Value::Empty => HeaderValue::Empty,
@@ -622,13 +622,31 @@ impl<'m> HeaderValue<'m> {
                 .map_or(HeaderValue::Empty, |entry| {
                     HeaderValue::ContentType(ContentType::new(resolver, data, entry))
                 }),
-            Value::Received(index) => data
-                .received
-                .get(index as usize)
-                .map_or(HeaderValue::Empty, |entry| {
-                    HeaderValue::Received(Received::new(resolver, entry))
-                }),
+            Value::Received(at) => match data.received.get(at.slot as usize).map(|slot| slot.get())
+            {
+                Some(Some(entry)) => HeaderValue::received(resolver, entry),
+                Some(None) => HeaderValue::first_received(resolver, data, at),
+                None => HeaderValue::Empty,
+            },
         }
+    }
+
+    #[inline]
+    fn received(resolver: Resolver<'m>, entry: &'m Option<ReceivedEntry>) -> Self {
+        entry.as_ref().map_or(HeaderValue::Empty, |entry| {
+            HeaderValue::Received(Received::new(resolver, entry))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_received(resolver: Resolver<'m>, data: &'m MessageData, at: ReceivedAt) -> Self {
+        data.received
+            .get(at.slot as usize)
+            .map_or(HeaderValue::Empty, |slot| {
+                let entry = slot.get_or_init(|| data.parse_received(resolver.source(), at.header));
+                HeaderValue::received(resolver, entry)
+            })
     }
 
     /// Whether the value is [`HeaderValue::Empty`].

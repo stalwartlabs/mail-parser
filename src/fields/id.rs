@@ -10,7 +10,7 @@ use memchr::memchr2_iter;
 use std::ops::Range;
 
 impl FieldCtx<'_> {
-    #[inline]
+    #[inline(never)]
     pub(crate) fn parse_id(&mut self, value: Range<usize>) -> Value {
         let bytes = self.bytes(value.clone());
         let base = value.start;

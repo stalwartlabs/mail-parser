@@ -262,17 +262,7 @@
               "helo": null,
               "helo_cmd": null,
               "via": null,
-              "date": {
-                "year": 1998,
-                "month": 8,
-                "day": 13,
-                "hour": 14,
-                "minute": 23,
-                "second": 232,
-                "tz_before_gmt": true,
-                "tz_hour": 0,
-                "tz_minute": 0
-              }
+              "date": null
             }
           },
           "offset_field": 691,

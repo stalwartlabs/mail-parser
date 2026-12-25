@@ -13,6 +13,8 @@ use super::{
 use core::arch::x86_64::*;
 
 const NIBBLE: i8 = 0x0f;
+const TUNED_FOR_SPLIT_LOADS: bool =
+    cfg!(all(target_feature = "sse4.2", not(target_feature = "avx")));
 
 impl Vector for __m128i {
     const BYTES: usize = 16;
@@ -129,9 +131,15 @@ impl Vector for __m256i {
     unsafe fn load(ptr: *const u8) -> Self {
         // SAFETY: our caller guarantees the CPU supports AVX2, as the
         // `Vector` contract requires for `__m256i`.
-        // It also guarantees `ptr` is readable for 32 bytes; the load is
+        // It also guarantees `ptr` is readable for 32 bytes; both loads are
         // unaligned.
-        unsafe { _mm256_loadu_si256(ptr.cast()) }
+        unsafe {
+            if TUNED_FOR_SPLIT_LOADS {
+                _mm256_lddqu_si256(ptr.cast())
+            } else {
+                _mm256_loadu_si256(ptr.cast())
+            }
+        }
     }
 
     #[inline(always)]

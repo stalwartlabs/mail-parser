@@ -345,17 +345,7 @@
       "by": {
         "Name": "scwsout1.nai.com"
       },
-      "date": {
-        "year": 2010,
-        "month": 7,
-        "day": 2,
-        "hour": 18,
-        "minute": 12,
-        "second": 211,
-        "tz_before_gmt": true,
-        "tz_hour": 8,
-        "tz_minute": 0
-      }
+      "date": null
     }
   },
   {
@@ -1735,7 +1725,7 @@
         "minute": 22,
         "second": 21,
         "tz_before_gmt": true,
-        "tz_hour": 0,
+        "tz_hour": 8,
         "tz_minute": 0
       }
     }
@@ -2939,17 +2929,7 @@
       },
       "id": "smtpdEDUB8h",
       "via": "SMTP",
-      "date": {
-        "year": 2014,
-        "month": 13,
-        "day": 11,
-        "hour": 50,
-        "minute": 12,
-        "second": 213,
-        "tz_before_gmt": true,
-        "tz_hour": 0,
-        "tz_minute": 0
-      }
+      "date": null
     }
   },
   {
@@ -2964,17 +2944,7 @@
       },
       "id": "smtpd1PBsZT",
       "via": "SMTP",
-      "date": {
-        "year": 2015,
-        "month": 13,
-        "day": 11,
-        "hour": 38,
-        "minute": 52,
-        "second": 213,
-        "tz_before_gmt": true,
-        "tz_hour": 0,
-        "tz_minute": 0
-      }
+      "date": null
     }
   },
   {
@@ -3713,17 +3683,7 @@
         "Name": "maropost.com"
       },
       "helo_cmd": "Helo",
-      "date": {
-        "year": 2014,
-        "month": 14,
-        "day": 9,
-        "hour": 36,
-        "minute": 56,
-        "second": 226,
-        "tz_before_gmt": true,
-        "tz_hour": 0,
-        "tz_minute": 0
-      }
+      "date": null
     }
   },
   {
@@ -4012,7 +3972,7 @@
         "minute": 15,
         "second": 21,
         "tz_before_gmt": true,
-        "tz_hour": 0,
+        "tz_hour": 7,
         "tz_minute": 0
       }
     }

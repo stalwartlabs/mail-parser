@@ -13,7 +13,7 @@
   },
   {
     "input": "<>< ><tag\n/>>hello    world< br \n />",
-    "expected": ">hello world\n"
+    "expected": "<>< >>hello world< br />"
   },
   {
     "input": "<head><title>ignore head</title><not head>xyz</not head></head><h1>&lt;body&gt;</h1>",
@@ -29,7 +29,7 @@
   },
   {
     "input": "   < p >  hello < / p > < p > world < / p >   !!! < br > ",
-    "expected": "hello\nworld\n!!!\n"
+    "expected": "< p > hello < / p > < p > world < / p > !!! < br >"
   },
   {
     "input": " <p>please unsubscribe <a href=#>here</a>.</p> ",

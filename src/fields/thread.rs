@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
+use crate::scan::swar;
+use memchr::memchr2;
 use std::str;
 
 const MAX_PREFIX_LEN: usize = 40;
@@ -241,7 +243,13 @@ pub fn thread_name(text: &str) -> &str {
     let mut seen_blob_header = false;
     let mut token_found = false;
 
-    for (pos, ch) in text.char_indices() {
+    let mut chars = text.chars();
+
+    loop {
+        let pos = text.len() - chars.as_str().len();
+        let Some(ch) = chars.next() else {
+            break;
+        };
         match ch {
             '[' => {
                 if !in_blob {
@@ -317,8 +325,14 @@ pub fn thread_name(text: &str) -> &str {
                     token_start = pos;
                     token_end = 0;
                     token_found = true;
-                } else if !in_blob && pos - token_start > MAX_PREFIX_LEN {
-                    break;
+                    if !in_blob {
+                        let rest = text.get(pos..).unwrap_or_default();
+                        let Some(prefix) = prefix_before_mark(rest) else {
+                            break;
+                        };
+                        token_end = pos + prefix.find(char::is_whitespace).unwrap_or(prefix.len());
+                        chars = rest.get(prefix.len()..).unwrap_or_default().chars();
+                    }
                 }
             }
         }
@@ -341,6 +355,24 @@ pub fn thread_name(text: &str) -> &str {
     }
 
     trim_trailing_fwd(text.get(thread_name_start..).unwrap_or_default())
+}
+
+fn prefix_before_mark(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let word = swar::load(bytes);
+    let marks = swar::equal_bytes(word, b':') | swar::equal_bytes(word, b'[');
+    let mark = if marks != 0 {
+        swar::first_byte(marks.into())
+    } else {
+        memchr2(b':', b'[', bytes)?
+    };
+    let prefix = text.get(..mark)?;
+    let is_too_long = mark > MAX_PREFIX_LEN
+        && prefix
+            .char_indices()
+            .rfind(|(_, ch)| !ch.is_whitespace())
+            .is_some_and(|(pos, _)| pos > MAX_PREFIX_LEN);
+    (!is_too_long).then_some(prefix)
 }
 
 fn trim_trailing_fwd(text: &str) -> &str {
@@ -413,6 +445,36 @@ mod tests {
         assert_eq!(tests.len(), 180);
         for (input, expected) in tests {
             assert_eq!(thread_name(&input), expected, "{input:?}");
+        }
+    }
+
+    // The last word of a prefix ends at most 41 bytes after the start of the first one.
+    #[test]
+    fn prefix_length_limit() {
+        for (words, blanks, is_prefix) in [
+            (38, 0, true),
+            (38, 30, true),
+            (39, 0, false),
+            (39, 30, false),
+        ] {
+            let text = format!("Re {}{}: Lunch", "a".repeat(words), " ".repeat(blanks));
+            let expected = if is_prefix { "Lunch" } else { text.as_str() };
+            assert_eq!(thread_name(&text), expected, "{text:?}");
+        }
+    }
+
+    // A bracket after a long prefix is found before the colon inside it.
+    #[test]
+    fn bracket_after_a_long_prefix() {
+        for (subject, expected) in [
+            ("respuesta [fwd: hello]", "hello"),
+            ("respuesta [x]: a: b", "b"),
+            (
+                "Lunch on Friday [fwd: hello]",
+                "Lunch on Friday [fwd: hello]",
+            ),
+        ] {
+            assert_eq!(thread_name(subject), expected, "{subject:?}");
         }
     }
 

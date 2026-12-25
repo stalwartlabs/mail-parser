@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
+use crate::scan::swar::{self, WORD};
 use std::{
     borrow::Cow,
     cmp::Ordering,
@@ -55,6 +56,7 @@ macro_rules! header_names {
 
         static CANONICAL: [&str; KNOWN_NAMES] = [$($name,)+];
 
+        #[cfg(test)]
         const LOWERCASE: [&str; KNOWN_NAMES] = [$($lc,)+];
 
         static VARIANTS: [HeaderName<'static>; KNOWN_NAMES] = [$(HeaderName::$variant,)+];
@@ -68,11 +70,11 @@ macro_rules! header_names {
             }
         }
 
-        pub(crate) fn lookup_lowercase(name: &[u8]) -> Option<u16> {
-            hashify::fnc_map!(name,
-                $($lc => Some(HeaderId::$variant as u16),)+
-                _ => None
+        pub(crate) fn lookup_words(name: &[u8], first: u64, last: u64) -> Option<u16> {
+            hashify::map_ignore_case_words!(name, first, last, u16,
+                $($lc => HeaderId::$variant as u16,)+
             )
+            .copied()
         }
     };
 }
@@ -336,20 +338,6 @@ header_names! {
     XProofpointSpamDetails, "X-Proofpoint-Spam-Details", "x-proofpoint-spam-details";
 }
 
-const fn longest(names: &[&str]) -> usize {
-    let mut index = 0;
-    let mut max = 0;
-    while index < names.len() {
-        if names[index].len() > max {
-            max = names[index].len();
-        }
-        index += 1;
-    }
-    max
-}
-
-pub(crate) const MAX_NAME_LEN: usize = longest(&LOWERCASE);
-
 pub(crate) fn known(id: u16) -> Option<&'static HeaderName<'static>> {
     VARIANTS.get(id as usize)
 }
@@ -359,13 +347,10 @@ pub(crate) fn canonical(id: u16) -> &'static str {
 }
 
 pub(crate) fn lookup(name: &[u8]) -> Option<u16> {
-    let mut buf = [0u8; MAX_NAME_LEN];
-    let lowercase = buf.get_mut(..name.len())?;
-    lowercase
-        .iter_mut()
-        .zip(name)
-        .for_each(|(out, byte)| *out = byte.to_ascii_lowercase());
-    lookup_lowercase(lowercase)
+    let last = name
+        .last_chunk::<WORD>()
+        .map_or(name, <[u8; WORD]>::as_slice);
+    lookup_words(name, swar::load(name), swar::load(last))
 }
 
 pub(crate) fn trim_blank_end(name: &[u8]) -> &[u8] {
@@ -701,7 +686,51 @@ mod tests {
             assert_eq!(lookup(lowercase.as_bytes()), Some(parsed.id()));
         }
         assert_eq!(KNOWN_NAMES, 252);
-        assert_eq!(MAX_NAME_LEN, 62);
+    }
+
+    // The lookup agrees with a comparison against every name when one byte differs.
+    #[test]
+    fn altered_names_match_a_linear_search() {
+        let search = |name: &[u8]| {
+            LOWERCASE
+                .iter()
+                .position(|known| known.as_bytes().eq_ignore_ascii_case(name))
+                .map(|id| id as u16)
+        };
+        let agree = |name: &[u8]| {
+            assert_eq!(
+                lookup(name),
+                search(name),
+                "{:?}",
+                String::from_utf8_lossy(name)
+            );
+        };
+        for canonical in CANONICAL {
+            let mut name = canonical.as_bytes().to_vec();
+            agree(&name);
+            for at in 0..name.len() {
+                let original = name[at];
+                for byte in [
+                    0,
+                    b'-',
+                    original ^ 1,
+                    original ^ 0x20,
+                    original ^ 0x40,
+                    original ^ 0x80,
+                ] {
+                    name[at] = byte;
+                    agree(&name);
+                }
+                name[at] = original;
+                agree(&name[..at]);
+                agree(&name[at..]);
+            }
+            for extra in *b"\0x-:" {
+                name.push(extra);
+                agree(&name);
+                name.pop();
+            }
+        }
     }
 
     #[test]

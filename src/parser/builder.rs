@@ -73,13 +73,16 @@ const INLINE_FRAMES: usize = 4;
 const SAVED_SEEKS: usize = 4;
 const SPILL_FRAMES: usize = 16;
 const FIRST_MESSAGES: usize = 8;
-const FIRST_SINGLE_PARTS: usize = 4;
-const FIRST_MULTIPART_PARTS: usize = 16;
+const FIRST_NESTED_PARTS: usize = 4;
+const MIN_MULTIPART_PARTS: usize = 4;
+const MAX_MULTIPART_PARTS: usize = 16;
+const BYTES_PER_PART: usize = 24;
 const FIRST_IDS: usize = 32;
 const FIRST_PENDING: usize = 16;
 const MIN_HEADERS: usize = 32;
 const MAX_HEADERS: usize = 128;
 const BYTES_PER_HEADER: usize = 128;
+const MIN_BYTES_PER_HEADER: usize = 24;
 
 #[derive(Debug)]
 struct Frames {
@@ -312,6 +315,7 @@ impl<'p, 'd> Builder<'p, 'd> {
             .first()
             .is_some_and(|message| message.root != NONE);
         self.data.sources = sources;
+        self.data.add_received_slots();
         self.pending.clear();
         self.data.scratch.frames = self.frames.into_spill();
         self.data.scratch.pending = self.pending;
@@ -319,9 +323,11 @@ impl<'p, 'd> Builder<'p, 'd> {
     }
 
     fn reserve(&mut self, len: usize) {
-        self.data
-            .headers
-            .reserve((len / BYTES_PER_HEADER).clamp(MIN_HEADERS, MAX_HEADERS));
+        self.data.headers.reserve(
+            (len / BYTES_PER_HEADER)
+                .clamp(MIN_HEADERS, MAX_HEADERS)
+                .min(len / MIN_BYTES_PER_HEADER + 1),
+        );
     }
 
     fn part(&mut self, src: &[u8], offset: usize) -> Next {
@@ -401,10 +407,14 @@ impl<'p, 'd> Builder<'p, 'd> {
                 .is_some_and(|name| !name.is_empty());
 
         if self.data.parts.capacity() == 0 {
-            self.data.parts.reserve_exact(if class.is_multipart {
-                FIRST_MULTIPART_PARTS
+            self.data.parts.reserve_exact(if self.headers_only {
+                1
+            } else if class.is_multipart {
+                (src.len() / BYTES_PER_PART).clamp(MIN_MULTIPART_PARTS, MAX_MULTIPART_PARTS)
+            } else if class.mime_type == MimeType::Message {
+                FIRST_NESTED_PARTS
             } else {
-                FIRST_SINGLE_PARTS
+                1
             });
         }
         self.data.parts.push(PartEntry {

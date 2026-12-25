@@ -728,6 +728,56 @@ fn fixtures_parse_with_every_kernel() {
     }
 }
 
+// Raw bytes above 0x7f at any offset of a header block come out as with a lossy decoder.
+#[test]
+fn non_ascii_headers_at_every_offset() {
+    let fields: [&[u8]; 4] = [
+        b"X-First: some text that is long enough for a block",
+        b"X-Second: ab",
+        b"X-Third: more text, and then some more text to cross the edge of a second block",
+        b"X-Last: end",
+    ];
+    for inserted in [&b"\xff"[..], b"\xc3\xa9", b"\xc3", b"\xe2\x82\xac"] {
+        for (target, field) in fields.iter().enumerate() {
+            for at in b"X-First: ".len()..=field.len() {
+                let mut raw = Vec::new();
+                let mut expected = Vec::new();
+                for (index, field) in fields.iter().enumerate() {
+                    let mut field = field.to_vec();
+                    if index == target {
+                        field.splice(at..at, inserted.iter().copied());
+                    }
+                    let (_, value) =
+                        field.split_at(field.iter().position(|&b| b == b':').expect("colon"));
+                    expected.push(String::from_utf8_lossy(&value[1..]).trim().to_string());
+                    raw.extend_from_slice(&field);
+                    raw.extend_from_slice(b"\r\n");
+                }
+                raw.extend_from_slice(b"\r\nbody");
+                let mut nested = b"Content-Type: message/rfc822\r\n\r\n".to_vec();
+                nested.extend_from_slice(&raw);
+                let mut encoded =
+                    b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+                        .to_vec();
+                encoded.extend_from_slice(base64::MIME.encode(&raw).as_bytes());
+                for kernel in Kernel::available() {
+                    let parser = MessageParser::new().kernel(kernel);
+                    for (raw, message) in [(&raw, 0), (&nested, 1), (&encoded, 1)] {
+                        let parsed = parser.parse(raw).expect("message");
+                        let message = parsed.messages().nth(message).expect("nested message");
+                        let values: Vec<_> = message
+                            .headers()
+                            .iter()
+                            .filter_map(|header| header.value().as_text())
+                            .collect();
+                        assert_eq!(values, expected, "{} at {at}", kernel.name());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn truncated_inputs_never_panic() {
     for file in fixture_files() {

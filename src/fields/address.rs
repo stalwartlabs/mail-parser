@@ -131,6 +131,7 @@ impl Item<'_> {
             .map(|pos| pos - self.start)
     }
 
+    #[inline(always)]
     fn shape(&self) -> Option<SimpleShape> {
         let bytes = self.bytes();
         let first = skip_space(bytes, 0);
@@ -350,9 +351,27 @@ impl FieldCtx<'_> {
     pub(crate) fn parse_address(&mut self, value: Range<usize>) -> Value {
         let mark = self.address_mark();
         let src = self.src();
+        let end = value.end.min(src.len());
+        let mut pos = value.start;
+        loop {
+            let Some(mailbox) = simple_mailbox(self, pos, end) else {
+                self.parse_items(pos, end);
+                break;
+            };
+            self.push_mailbox(mailbox.name, mailbox.address);
+            match src.get(mailbox.end..end).and_then(<[u8]>::first) {
+                Some(b',' | b';') => pos = mailbox.end + 1,
+                _ => break,
+            }
+        }
+        self.address_list(mark)
+    }
+
+    #[inline(never)]
+    fn parse_items(&mut self, start: usize, end: usize) {
         let mut parser = Parser {
-            src,
-            end: value.end.min(src.len()),
+            src: self.src(),
+            end,
             state: State::Name,
             outer: State::Name,
             depth: 0,
@@ -375,21 +394,54 @@ impl FieldCtx<'_> {
             pending: None,
             group: None,
         };
-        parser.run(self, value.start);
+        parser.run(self, start);
         parser.add_token();
         parser.add_address(self);
         parser.close_group(self);
         self.put_bytes_scratch(parser.raw);
         self.put_text_scratch(parser.text);
-        self.address_list(mark)
     }
+}
+
+struct SimpleMailbox {
+    name: Option<Str>,
+    address: Option<Str>,
+    end: usize,
+}
+
+#[inline(always)]
+fn simple_mailbox(ctx: &mut FieldCtx<'_>, start: usize, end: usize) -> Option<SimpleMailbox> {
+    let item = Item {
+        kernel: ctx.kernel(),
+        src: ctx.src(),
+        start,
+        end,
+    };
+    let bytes = item.bytes();
+    let (name, address, after) = item.shape()?;
+    let delimiter = skip_space(bytes, after);
+    if !matches!(bytes.get(delimiter), None | Some(b',' | b';' | b'\n'))
+        || address
+            .as_ref()
+            .and_then(|range| bytes.get(range.clone()))
+            .is_some_and(has_control_or_tab)
+    {
+        return None;
+    }
+    let name = name.map(|range| ctx.borrow(start + range.start..start + range.end));
+    let address = address.map(|range| ctx.borrow(start + range.start..start + range.end));
+    Some(SimpleMailbox {
+        name,
+        address,
+        end: start + delimiter,
+    })
 }
 
 impl<'x> Parser<'x> {
     fn run(&mut self, ctx: &mut FieldCtx<'_>, start: usize) {
         let src = self.src;
         let mut pos = start;
-        let mut item_start = true;
+        let mut item_start = false;
         loop {
             if item_start {
                 item_start = false;
@@ -852,32 +904,10 @@ impl<'x> Parser<'x> {
     }
 
     fn simple_item(&mut self, ctx: &mut FieldCtx<'_>, start: usize) -> Option<usize> {
-        let item = Item {
-            kernel: ctx.kernel(),
-            src: self.src,
-            start,
-            end: self.end,
-        };
-        let bytes = item.bytes();
-        let (name, address, after) = item.shape()?;
-        if !matches!(
-            bytes.get(skip_space(bytes, after)),
-            None | Some(b',' | b';' | b'\n')
-        ) {
-            return None;
-        }
-        if address
-            .as_ref()
-            .and_then(|range| bytes.get(range.clone()))
-            .is_some_and(has_control_or_tab)
-        {
-            return None;
-        }
-        let name = name.map(|range| ctx.borrow(start + range.start..start + range.end));
-        let address = address.map(|range| ctx.borrow(start + range.start..start + range.end));
-        self.push_member(ctx, name, address);
+        let mailbox = simple_mailbox(ctx, start, self.end)?;
+        self.push_member(ctx, mailbox.name, mailbox.address);
         self.last_encoded = false;
-        Some(start + after)
+        Some(mailbox.end)
     }
 
     fn write_group_name(&self, out: &mut String) {
@@ -1007,6 +1037,39 @@ mod tests {
             assert_eq!(parse(&header), expected, "{header:?}");
             let crlf = header.replace("\r\n", "\n").replace('\n', "\r\n");
             assert_eq!(parse(&crlf), expected, "{crlf:?}");
+        }
+    }
+
+    // Items after a plain mailbox are read, whatever separates them and whatever they are.
+    #[test]
+    fn items_after_a_plain_mailbox() {
+        let first = mailbox(None, Some("a@b.example"));
+        let named = |name| mailbox(Some(name), Some("c@d.example"));
+        for separator in [";", ",", " ; ", " , ", "\r\n ;\r\n ", "\r\n ,\r\n "] {
+            for (rest, expected) in [
+                ("c@d.example", mailbox(None, Some("c@d.example"))),
+                ("Jo <c@d.example>", named("Jo")),
+                (r#""x\"y" <c@d.example>"#, named("x\"y")),
+                ("=?utf-8?q?Jo?= <c@d.example>", named("Jo")),
+                (
+                    "g: c@d.example;",
+                    json!({"group": {
+                        "name": "g",
+                        "mailboxes": [mailbox_json(None, Some("c@d.example"))],
+                    }}),
+                ),
+            ] {
+                let header = format!("a@b.example{separator}{rest}\r\n");
+                assert_eq!(parse(&header), json!([first, expected]), "{header:?}");
+                let header = format!("a@b.example{separator}{rest}, a@b.example\r\n");
+                assert_eq!(
+                    parse(&header),
+                    json!([first, expected, first]),
+                    "{header:?}"
+                );
+            }
+            let header = format!("a@b.example{separator}\r\n");
+            assert_eq!(parse(&header), json!([first]), "{header:?}");
         }
     }
 

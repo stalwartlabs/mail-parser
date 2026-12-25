@@ -21,12 +21,12 @@ use crate::{
     HeaderValue,
     scan::Kernel,
     store::{
-        AddressEntry, ContentTypeEntry, GROUP_BIT, MessageData, ParamEntry, ReceivedEntry, Span,
-        Str, Value,
+        AddressEntry, ContentTypeEntry, GROUP_BIT, HeaderEntry, MessageData, ParamEntry,
+        ReceivedAt, ReceivedEntry, Span, Str, Value,
     },
     view::Resolver,
 };
-use std::{fmt, ops::Range};
+use std::{fmt, mem::ManuallyDrop, ops::Range, sync::OnceLock};
 
 /// How a header value is parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,17 +71,59 @@ impl HeaderForm {
         ParsedValue::new(self, value, 0..value.len())
     }
 
-    pub(crate) fn parse_field(self, ctx: &mut FieldCtx<'_>, value: Range<usize>) -> Value {
+    #[inline(always)]
+    pub(crate) fn parse_field(
+        self,
+        ctx: &mut FieldCtx<'_>,
+        value: Range<usize>,
+        header: HeaderEntry,
+    ) {
         match self {
-            HeaderForm::Raw => ctx.parse_raw(value),
-            HeaderForm::Text => ctx.parse_unstructured(value),
+            HeaderForm::Raw => {
+                let value = ctx.parse_raw(value);
+                ctx.push_header(header, value);
+            }
+            HeaderForm::Text => {
+                let value = ctx.parse_unstructured(value);
+                ctx.push_header(header, value);
+            }
+            HeaderForm::Addresses => {
+                let value = ctx.parse_address(value);
+                ctx.push_header(header, value);
+            }
+            HeaderForm::MessageIds => {
+                let value = ctx.parse_id(value);
+                ctx.push_header(header, value);
+            }
+            HeaderForm::CommaList => {
+                let value = ctx.parse_comma_list(value);
+                ctx.push_header(header, value);
+            }
+            HeaderForm::Date => {
+                let value = ctx.parse_date(value);
+                ctx.push_header(header, value);
+            }
+            HeaderForm::ContentType => {
+                let value = ctx.parse_content_type(value);
+                ctx.push_header(header, value);
+            }
+            HeaderForm::Received => {
+                let value = ctx.next_received();
+                ctx.push_header(header, value);
+            }
+            HeaderForm::Ignore => ctx.push_header(header, Value::Empty),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_stored(self, ctx: &mut FieldCtx<'_>, value: Range<usize>) -> Value {
+        match self {
             HeaderForm::Addresses => ctx.parse_address(value),
             HeaderForm::MessageIds => ctx.parse_id(value),
             HeaderForm::CommaList => ctx.parse_comma_list(value),
-            HeaderForm::Date => ctx.parse_date(value),
             HeaderForm::ContentType => ctx.parse_content_type(value),
             HeaderForm::Received => ctx.parse_received(value),
-            HeaderForm::Ignore => Value::Empty,
+            _ => Value::Empty,
         }
     }
 }
@@ -120,7 +162,7 @@ impl<'x> ParsedValue<'x> {
             | HeaderForm::CommaList
             | HeaderForm::ContentType
             | HeaderForm::Received => {
-                return Self::stored(source, |ctx| form.parse_field(ctx, range));
+                return Self::stored(source, |ctx| form.parse_stored(ctx, range));
             }
         };
         ParsedValue {
@@ -173,14 +215,6 @@ pub(crate) fn first_field(source: &[u8], range: Range<usize>) -> Range<usize> {
 const FIRST_ADDRESSES: usize = 16;
 const FIRST_PARAMS: usize = 16;
 const FIRST_CONTENT_TYPES: usize = 16;
-const FIRST_RECEIVED: usize = 8;
-
-fn push_sized<T>(items: &mut Vec<T>, item: T, first: usize) {
-    if items.capacity() == 0 {
-        items.reserve_exact(first);
-    }
-    items.push(item);
-}
 
 pub(crate) fn push_utf8_lossy(out: &mut String, bytes: &[u8]) {
     for chunk in bytes.utf8_chunks() {
@@ -223,6 +257,11 @@ impl<'a> FieldCtx<'a> {
         FieldCtx { src, data, kernel }
     }
 
+    #[inline(always)]
+    fn push_header(&mut self, header: HeaderEntry, value: Value) {
+        self.data.headers.push(HeaderEntry { value, ..header });
+    }
+
     pub(crate) fn src(&self) -> &'a [u8] {
         self.src
     }
@@ -237,10 +276,6 @@ impl<'a> FieldCtx<'a> {
 
     pub(crate) fn resolve(&self, text: Str) -> &str {
         text.resolve(self.src, &self.data.strings)
-    }
-
-    pub(crate) fn try_borrow(&self, range: Range<usize>) -> Option<Str> {
-        Str::borrow(self.src, range)
     }
 
     pub(crate) fn borrow(&mut self, range: Range<usize>) -> Str {
@@ -429,8 +464,16 @@ impl<'a> FieldCtx<'a> {
     }
 
     pub(crate) fn received(&mut self, entry: ReceivedEntry) -> Value {
-        let index = self.data.received.len() as u32;
-        push_sized(&mut self.data.received, entry, FIRST_RECEIVED);
-        Value::Received(index)
+        self.data.received = vec![ManuallyDrop::new(OnceLock::from(Some(entry)))];
+        Value::Received(ReceivedAt { slot: 0, header: 0 })
+    }
+
+    fn next_received(&mut self) -> Value {
+        let slot = self.data.scratch.received;
+        self.data.scratch.received += 1;
+        Value::Received(ReceivedAt {
+            slot,
+            header: self.data.headers.len() as u32,
+        })
     }
 }

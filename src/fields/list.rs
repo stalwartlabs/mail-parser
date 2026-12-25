@@ -23,22 +23,23 @@ impl FieldCtx<'_> {
         } else if memchr_iter(b'=', bytes).any(|at| bytes.get(at + 1) == Some(&b'?')) {
             ListParser::run(self, range);
         } else {
+            let is_folded = memchr(b'\n', bytes).is_some();
             let mut start = 0;
             for end in memchr_iter(b',', bytes).chain(once(bytes.len())) {
-                self.push_plain_item(range.start + start..range.start + end);
+                self.push_plain_item(range.start + start..range.start + end, is_folded);
                 start = end + 1;
             }
         }
         self.text_list(mark)
     }
 
-    fn push_plain_item(&mut self, item: Range<usize>) {
+    fn push_plain_item(&mut self, item: Range<usize>, is_folded: bool) {
         let item = self.trim_fws(item);
         if item.is_empty() {
             return;
         }
         let bytes = self.bytes(item.clone());
-        let text = if memchr(b'\n', bytes).is_none() {
+        let text = if !is_folded || memchr(b'\n', bytes).is_none() {
             self.borrow(item)
         } else {
             self.push_with(|pool| {
@@ -122,8 +123,13 @@ impl<'a> ListParser<'a> {
                 }
                 _ => (),
             }
+            let rest = parser.bytes.get(pos..).unwrap_or_default();
+            pos += rest
+                .iter()
+                .position(|byte| matches!(byte, b'\n' | b' ' | b'\t' | b'\r' | b','))
+                .unwrap_or(rest.len());
             parser.is_token_start = false;
-            parser.token = Some(parser.token.map_or(index, |token| token.start)..index + 1);
+            parser.token = Some(parser.token.map_or(index, |token| token.start)..pos);
         }
         parser.add_item(ctx);
         ctx.put_text_scratch(parser.text);
@@ -245,6 +251,15 @@ mod tests {
     const EDGE_CASES: &[Case] = &[
         (b"caf\xc3\xa9, x\xff\n", Some(&["caf\u{e9}", "x\u{fffd}"])),
         (b"a\xc3\n \xa9b\n", Some(&["a\u{fffd} \u{fffd}b"])),
+        (
+            b"a=?b =?c d, x\ry\r\n z,\n =\n",
+            Some(&["a=?b =?c d", "x\ry z", "="]),
+        ),
+        (b"a\t=?utf-8?q?b?= c\n", Some(&["a b c"])),
+        (
+            b"k=v w, plain,, folded\r\n item\n",
+            Some(&["k=v w", "plain", "folded item"]),
+        ),
     ];
 
     fn parse(input: &[u8]) -> Items {

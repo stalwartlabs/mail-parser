@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
+use crate::scan::swar;
 use std::ops::Range;
 
 const POOL_BIT: u32 = 1 << 31;
@@ -74,7 +75,9 @@ impl Str {
     pub(crate) fn borrow(source: &[u8], range: Range<usize>) -> Option<Str> {
         let bytes = source.get(range.clone())?;
         let len = bytes.len();
-        if len > MAX_LEN || range.start > u32::MAX as usize || !bytes.is_ascii() && !is_utf8(bytes)
+        if len > MAX_LEN
+            || range.start > u32::MAX as usize
+            || !swar::is_ascii(bytes) && !is_utf8(bytes)
         {
             return None;
         }
@@ -116,6 +119,7 @@ impl Str {
         source.get(self.range()).map_or("", source_str)
     }
 
+    #[inline]
     pub(crate) fn resolve_option<'a>(self, source: &'a [u8], pool: &'a str) -> Option<&'a str> {
         self.is_some().then(|| self.resolve(source, pool))
     }

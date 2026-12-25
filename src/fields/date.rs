@@ -110,14 +110,18 @@ fn canonical(bytes: &[u8]) -> Option<DateTime> {
     ))
 }
 
+pub(super) fn full_year(year: u32) -> u32 {
+    match year {
+        0..=49 => year + 2000,
+        50..=999 => year + 1900,
+        _ => year,
+    }
+}
+
 fn date_time(parts: [u32; SLOTS], month: u8, tz_before_gmt: bool) -> DateTime {
     let [day, _, year, hour, minute, second, zone] = parts;
     DateTime {
-        year: match year {
-            0..=49 => year + 2000,
-            50..=99 => year + 1900,
-            _ => year,
-        } as u16,
+        year: full_year(year) as u16,
         month,
         day: day as u8,
         hour: hour as u8,
@@ -129,7 +133,38 @@ fn date_time(parts: [u32; SLOTS], month: u8, tz_before_gmt: bool) -> DateTime {
     }
 }
 
+#[inline(always)]
 fn fixed_tail(day: u32, bytes: &[u8]) -> Option<DateTime> {
+    let (fields, trailer) = fixed_fields(bytes)?;
+    let (month, _) = month_name(&fields.month)?;
+    numeric_zone_end(trailer)?;
+    Some(date_time(
+        [
+            day,
+            0,
+            fields.year,
+            fields.hour,
+            fields.minute,
+            fields.second,
+            fields.zone,
+        ],
+        month,
+        fields.tz_before_gmt,
+    ))
+}
+
+pub(super) struct FixedFields {
+    pub(super) month: [u8; 3],
+    pub(super) year: u32,
+    pub(super) hour: u32,
+    pub(super) minute: u32,
+    pub(super) second: u32,
+    pub(super) zone: u32,
+    pub(super) tz_before_gmt: bool,
+}
+
+#[inline(always)]
+pub(super) fn fixed_fields(bytes: &[u8]) -> Option<(FixedFields, &[u8])> {
     let (block, trailer) = bytes.split_first_chunk::<FIXED_TAIL>()?;
     let (&month_year, rest) = block.split_first_chunk::<8>()?;
     let (&time, _) = rest.split_first_chunk::<8>()?;
@@ -137,23 +172,20 @@ fn fixed_tail(day: u32, bytes: &[u8]) -> Option<DateTime> {
     let month_year = MONTH_YEAR.digits(month_year)?;
     let time = TIME.digits(time)?;
     let second_zone = SECOND_ZONE.digits(second_zone)?;
-    let &[.., sign @ (b'+' | b'-'), _, _, _, _] = block else {
+    let &[m1, m2, m3, .., sign @ (b'+' | b'-'), _, _, _, _] = block else {
         return None;
     };
-    let (month, _) = month_name(block)?;
-    numeric_zone_end(trailer)?;
-    Some(date_time(
-        [
-            day,
-            0,
-            lanes(month_year, 4, 4),
-            lanes(time, 1, 2),
-            lanes(time, 4, 2),
-            lanes(second_zone, 0, 2),
-            lanes(second_zone, 4, 4),
-        ],
-        month,
-        sign == b'-',
+    Some((
+        FixedFields {
+            month: [m1, m2, m3],
+            year: lanes(month_year, 4, 4),
+            hour: lanes(time, 1, 2),
+            minute: lanes(time, 4, 2),
+            second: lanes(second_zone, 0, 2),
+            zone: lanes(second_zone, 4, 4),
+            tz_before_gmt: sign == b'-',
+        },
+        trailer,
     ))
 }
 
@@ -190,6 +222,7 @@ impl Layout {
         layout
     }
 
+    #[inline(always)]
     fn digits(&self, word: [u8; 8]) -> Option<u64> {
         let diff = u64::from_le_bytes(word) ^ self.template;
         let values = diff & self.digits;
@@ -198,6 +231,7 @@ impl Layout {
     }
 }
 
+#[inline(always)]
 fn lanes(word: u64, first: u32, count: u32) -> u32 {
     (first..first + count).fold(0, |value, lane| {
         value * 10 + ((word >> (lane * 8)) & 0xff) as u32
@@ -339,8 +373,8 @@ fn obs_key(letter: u8, bytes: &[u8]) -> ([u8; 3], &[u8]) {
     }
 }
 
-fn obs_zone(key: [u8; 3]) -> i32 {
-    match &key {
+pub(super) fn obs_zone(key: [u8; 3]) -> i32 {
+    match &key.map(|letter| letter.to_ascii_uppercase()) {
         b"EDT" => -4,
         b"EST" | b"CDT" => -5,
         b"CST" | b"MDT" => -6,
@@ -656,6 +690,67 @@ mod tests {
         );
         assert_eq!(DateTime::parse_rfc822("not a date"), None);
         assert_eq!(DateTime::parse_rfc822(""), None);
+    }
+
+    // The zone names of RFC 5322 section 4.3 ignore case.
+    #[test]
+    fn named_zones_ignore_case() {
+        for (zone, expected) in [
+            ("EST", "-05:00"),
+            ("EDT", "-04:00"),
+            ("CST", "-06:00"),
+            ("CDT", "-05:00"),
+            ("MST", "-07:00"),
+            ("MDT", "-06:00"),
+            ("PST", "-08:00"),
+            ("PDT", "-07:00"),
+            ("GMT", "Z"),
+            ("UT", "Z"),
+        ] {
+            let lower = zone.to_ascii_lowercase();
+            let (first, _) = zone.split_at(1);
+            let (_, rest) = lower.split_at(1);
+            for zone in [zone, &lower, &format!("{first}{rest}")] {
+                for text in [
+                    format!("Sat, 30 Jun 2001 10:35:28 {zone}"),
+                    format!("(x) 30 Jun 2001 10:35:28 {zone}\n"),
+                ] {
+                    assert_eq!(
+                        parse(&text).map(|date| date.to_rfc3339()),
+                        Some(format!("2001-06-30T10:35:28{expected}")),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // RFC 5322 section 4.3: years of two and three digits.
+    #[test]
+    fn short_years() {
+        for (year, expected) in [
+            ("00", 2000),
+            ("49", 2049),
+            ("50", 1950),
+            ("99", 1999),
+            ("100", 2000),
+            ("126", 2026),
+            ("999", 2899),
+            ("1000", 1000),
+            ("2026", 2026),
+        ] {
+            for text in [
+                format!("Thu, 24 Dec {year} 10:00:00 +0000"),
+                format!("24 Dec {year} 10:00:00 GMT"),
+                format!("(x) 24 Dec {year} 10:00 +0000"),
+            ] {
+                assert_eq!(
+                    parse(&text).map(|date| date.year),
+                    Some(expected),
+                    "{text:?}"
+                );
+            }
+        }
     }
 
     const SAMPLES: [&str; 12] = [

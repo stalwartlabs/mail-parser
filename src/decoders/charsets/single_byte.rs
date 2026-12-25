@@ -23,6 +23,7 @@ const SMALL_MASK: usize = 511;
 const LARGE_CHUNK: usize = 512;
 const LARGE_MASK: usize = 2047;
 const SIMD_VALIDATION_LEN: usize = 64;
+const STEP: usize = 8;
 
 pub(super) struct Table {
     chars: [char; 256],
@@ -131,6 +132,24 @@ impl Table {
         }
     }
 
+    #[inline(always)]
+    fn encode<const MASK: usize, const BUFFER: usize>(
+        &self,
+        bytes: &[u8],
+        buffer: &mut [u8; BUFFER],
+        mut len: usize,
+    ) -> usize {
+        for &byte in bytes {
+            let entry = self.encoded[usize::from(byte)];
+            let start = len & MASK;
+            if let Some(slot) = buffer.get_mut(start..start + ENTRY_LEN) {
+                slot.copy_from_slice(&entry);
+            }
+            len = start + usize::from(entry[LENGTH_BYTE]);
+        }
+        len
+    }
+
     fn push_chunks<const CHUNK: usize, const MASK: usize, const BUFFER: usize>(
         &self,
         bytes: &[u8],
@@ -144,14 +163,11 @@ impl Table {
         let single_chunk = bytes.len() <= CHUNK;
         for chunk in bytes.chunks(CHUNK) {
             let mut len = 0;
-            for &byte in chunk {
-                let entry = self.encoded[usize::from(byte)];
-                let start = len & MASK;
-                if let Some(slot) = buffer.get_mut(start..start + ENTRY_LEN) {
-                    slot.copy_from_slice(&entry);
-                }
-                len = start + usize::from(entry[LENGTH_BYTE]);
+            let (steps, tail) = chunk.as_chunks::<STEP>();
+            for step in steps {
+                len = self.encode::<MASK, BUFFER>(step, &mut buffer, len);
             }
+            len = self.encode::<MASK, BUFFER>(tail, &mut buffer, len);
             let validated = if single_chunk {
                 len.max(SIMD_VALIDATION_LEN)
             } else {

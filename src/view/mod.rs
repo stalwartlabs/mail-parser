@@ -38,10 +38,12 @@ impl<'m> Resolver<'m> {
         self.source
     }
 
+    #[inline]
     pub(crate) fn str(self, text: Str) -> &'m str {
         text.resolve(self.source, self.pool)
     }
 
+    #[inline]
     pub(crate) fn opt(self, text: Str) -> Option<&'m str> {
         text.resolve_option(self.source, self.pool)
     }

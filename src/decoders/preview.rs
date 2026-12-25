@@ -132,10 +132,16 @@ fn truncate_chars(text: &str, max_len: usize) -> String {
     let kept = text
         .get(..text.floor_char_boundary(keep))
         .unwrap_or_default();
-    let mut result = String::with_capacity(kept.len() + ELLIPSIS.len());
-    result.push_str(kept);
-    result.extend(ellipsis);
-    result
+    if let Some(ellipsis) = ellipsis
+        && let Some(len) = kept.len().checked_add(ellipsis.len())
+    {
+        let mut result = String::with_capacity(len);
+        result.push_str(kept);
+        result.push_str(ellipsis);
+        result
+    } else {
+        kept.to_owned()
+    }
 }
 
 fn truncate_owned(mut text: String, max_len: usize) -> String {

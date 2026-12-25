@@ -11,8 +11,8 @@ const BELOW_LIMIT: u8 = 0x80;
 const CLASS: u8 = 1;
 const BITMAP_BYTES: usize = 16;
 const BITS: usize = 8;
-const HIGH_BIT: usize = 7;
 const FIELD_STOPS: u8 = 0x21;
+const ASCII_LEN: usize = 64;
 
 static SIMPLE_NAME: ByteSet = ByteSet::with_marks(b"\n\r,;<\"(:=", b"@");
 static SIMPLE_QUOTED: ByteSet = ByteSet::new(b"\n\r\"\\=");
@@ -53,16 +53,12 @@ pub fn check(data: &[u8]) {
             sets(set, hay);
         }
     }
-    let (low, high, limit) = match data {
-        [low, high, limit, ..] => (
-            low & ASCII_MASK,
-            high & ASCII_MASK,
-            limit % (BELOW_LIMIT + 1),
-        ),
-        _ => (b'A', b'Z', FIELD_STOPS),
-    };
+    variants(data, SHIFTS, ascii);
+    let limit = data
+        .get(2)
+        .map_or(FIELD_STOPS, |limit| limit % (BELOW_LIMIT + 1));
     for skip in 0..data.len().min(swar::WORD) {
-        words(data.get(skip..).unwrap_or_default(), low, high, limit);
+        words(data.get(skip..).unwrap_or_default(), limit);
     }
 }
 
@@ -102,6 +98,20 @@ fn scans(hay: &[u8]) {
                 assert_eq!(scan(kernel, hay, from), scan(Kernel::SCALAR, hay, from));
             }
         }
+    }
+}
+
+fn ascii(hay: &[u8]) {
+    for bytes in [
+        hay,
+        hay.get(..ASCII_LEN.min(hay.len())).unwrap_or_default(),
+    ] {
+        assert_eq!(
+            swar::is_ascii(bytes),
+            bytes.iter().all(|&byte| byte < 0x80),
+            "is_ascii over {} bytes",
+            bytes.len()
+        );
     }
 }
 
@@ -206,7 +216,7 @@ fn set_scans(set: &ByteSet, hay: &[u8], end: usize) {
     }
 }
 
-fn words(hay: &[u8], low: u8, high: u8, limit: u8) {
+fn words(hay: &[u8], limit: u8) {
     for chunk in hay.chunks(swar::WORD) {
         let mut bytes = [0u8; swar::WORD];
         bytes
@@ -215,7 +225,7 @@ fn words(hay: &[u8], low: u8, high: u8, limit: u8) {
             .for_each(|(out, &byte)| *out = byte);
         let word = swar::load(chunk);
         assert_eq!(word, u64::from_le_bytes(bytes), "swar::load");
-        let first = |mask: u64| (mask != 0).then(|| swar::first_byte(mask));
+        let first = |mask: u64| (mask != 0).then(|| swar::first_byte(mask.into()));
         assert_eq!(
             first(swar::equal_bytes(word, b':')),
             bytes.iter().position(|&byte| byte == b':')
@@ -228,18 +238,6 @@ fn words(hay: &[u8], low: u8, high: u8, limit: u8) {
             first(swar::bytes_below(word, limit)),
             bytes.iter().position(|&byte| byte < limit),
             "bytes_below {limit}"
-        );
-        let range = swar::ascii_in_range(word, low, high);
-        for (index, byte) in bytes.iter().enumerate() {
-            assert_eq!(
-                range >> (index * BITS + HIGH_BIT) & 1 == 1,
-                (low..=high).contains(byte),
-                "ascii_in_range {low}..={high} byte {byte}"
-            );
-        }
-        assert_eq!(
-            swar::ascii_lowercase(word).to_le_bytes(),
-            bytes.map(|byte| byte.to_ascii_lowercase())
         );
     }
 }

@@ -62,13 +62,16 @@ pub(crate) fn standalone(src: &[u8], value: Range<usize>) -> Result<Value, Pendi
     if value.is_empty() {
         return Ok(Value::Text(Str::EMPTY));
     }
-    let shape = Shape::of(src.get(value.clone()).unwrap_or_default());
-    if shape == Shape::Line
-        && let Some(text) = Str::borrow(src, value.clone())
-    {
-        return Ok(Value::Text(text));
+    match Shape::of(src.get(value.clone()).unwrap_or_default()) {
+        Shape::Line => match Str::borrow(src, value.clone()) {
+            Some(text) => Ok(Value::Text(text)),
+            None => Err(Pending {
+                value,
+                shape: Shape::Line,
+            }),
+        },
+        shape => Err(Pending { value, shape }),
     }
-    Err(Pending { value, shape })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +82,7 @@ enum Shape {
 }
 
 impl Shape {
+    #[inline(always)]
     fn of(bytes: &[u8]) -> Shape {
         let mut shape = Shape::Line;
         for at in memchr3_iter(b'\n', b'\r', b'=', bytes) {

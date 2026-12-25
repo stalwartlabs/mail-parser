@@ -2,9 +2,29 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [1.0.7] - Unreleased
+## [1.1.0] - 2026-12-25
+
+### Changed
+- Parsing takes 29% less time on x86_64 and 16 to 17% less on aarch64 for typical mail without `Received` fields, also with `parse_headers`.
+- `Received` fields are parsed when they are first read instead of during the parse, and the message keeps the result for later reads. Together with the line above, messages with several `Received` fields are parsed in 58 to 61% less time on x86_64 and 50 to 59% less on aarch64. Except for the fixes below, the values are the same as before.
+- Reading decoded quoted-printable bodies takes 70 to 84% less time on x86_64 and 37 to 63% less on aarch64, and `decoded_len()` of base64 and quoted-printable parts 72 to 91% and 52 to 72% less.
+- `html_to_text` takes 25 to 70% less time on x86_64 and 26 to 65% less on aarch64, and `preview_html` 21 to 70% and 22 to 63% less.
+- Text in Latin and Cyrillic single-byte charsets is decoded in 16 to 17% less time on x86_64 (not on AMD Zen 3) and 18 to 21% less on aarch64.
+- Reading header values takes 37 to 54% less time on x86_64 and 25 to 41% less on aarch64 in Cargo's default release profile.
+- `thread_name` takes up to 66% less time on x86_64 and 57% less on aarch64, and `DateTime::to_rfc822` and `DateTime::to_rfc3339` 85% less on both.
+- Small messages request up to 61% less memory: the first allocations for header fields and parts now follow the length of the message, and `Received` values take none until they are read.
+- The mbox iterator allocates the contents of most messages once instead of growing them, and the Maildir iterator reads the metadata of each file once instead of twice and takes 26% less time on x86_64 and 22% less on aarch64.
+- Requires encodify 1.0.4 and hashify 0.3.3.
 
 ### Fixed
+- `html_to_text` and HTML previews returned no text for a document whose `<head>` is never closed, such as `<head><title>Title</title><p>Hello</p>`. A `<body>`, a block element, a line break or a table cell now ends an open head. The text of a `<title>`, and any other text before such a tag, stays hidden.
+- `html_to_text` and HTML previews dropped the text after a `<` that starts no tag, so `a <3 b` gave `a` and `if 1 < 2 then` gave `if 1`. A `<` that is not followed by a letter, `/`, `!` or `?` is now text, as in the HTML standard. This also holds for a tag written with a space after the `<`: `< p >` is no longer read as `<p>` and stays in the text.
+- `html_to_text` and HTML previews decoded the numeric character references from `&#128;` to `&#159;` as control characters. They now give the windows-1252 characters that the HTML standard assigns, so `it&#146;s` gives `it’s`, and `&#0;` gives U+FFFD.
+- A number in the date of a `Received` field that is too large was cut to fit, so hour `300` was read as `44` and year `65537` as `1`. The same happened to a number in the wrong place, as in `Fri Feb 07 10:18:12 2003 -0800`, which gave a date in 2010. Such a field now has no date, and a field that holds nothing else is an empty value.
+- The zone names `EST`, `EDT`, `CST`, `CDT`, `MST`, `MDT`, `PST` and `PDT` in the date of a `Received` field were read as UTC. They now give their offset, as they already did in `Date`.
+- A year written with three digits, as in `1 Jul 121 10:52:37 +0200`, was kept as it is. In `Date` and `Received` fields and in `DateTime::parse_rfc822`, 1900 is now added to a year from 100 to 999, as RFC 5322 requires, which gives 2021 here. Leading zeros do not count, so `0121` is also 2021.
+- Zone names in lower or mixed case, such as `edt`, were read as UTC in `Date` and `Received` fields and in `DateTime::parse_rfc822`. They are now read like the names in upper case. In `Date` only the first three letters of a zone name count, as before, so an unknown name that starts with one of these names, such as `estonia`, now gives its offset instead of UTC.
+- Adjacent encoded words in a charset other than ISO-2022 lost an escape sequence such as `ESC ( B` where they were joined (encodify 1.0.4).
 - `DateTime::parse_rfc3339` read a field with missing digits as a different value, so the month in `2021-1-20T14:22:01Z` became October, and accepted out-of-range fields, days the month does not have and text after the date. It now returns `None` for all of these; a date without a time offset is still accepted (#176).
 
 ## [1.0.6] - 2026-12-15

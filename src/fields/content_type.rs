@@ -175,11 +175,10 @@ struct SimpleParam {
     value: Option<(usize, usize)>,
 }
 
-struct Simple {
+struct Simple<'p> {
     ctype: Token,
     subtype: Option<Token>,
-    params: [SimpleParam; MAX_SIMPLE_PARAMS],
-    len: usize,
+    params: &'p [SimpleParam],
 }
 
 fn run_of(bytes: &[u8], at: usize, class: u8) -> (usize, u8) {
@@ -248,31 +247,31 @@ impl Kernel {
         }
     }
 
-    fn simple_content_type(self, bytes: &[u8]) -> Option<Simple> {
+    fn simple_content_type<'p>(
+        self,
+        bytes: &[u8],
+        params: &'p mut [SimpleParam; MAX_SIMPLE_PARAMS],
+    ) -> Option<Simple<'p>> {
         let ctype = name_token(bytes, skip_blank(bytes, 0))?;
-        let mut simple = Simple {
-            ctype,
-            subtype: None,
-            params: [SimpleParam::default(); MAX_SIMPLE_PARAMS],
-            len: 0,
-        };
+        let mut subtype = None;
+        let mut len = 0;
         let mut at = ctype.end;
         if bytes.get(at) == Some(&b'/') {
-            let subtype = name_token(bytes, at + 1)?;
-            simple.subtype = Some(subtype);
-            at = subtype.end;
+            let name = name_token(bytes, at + 1)?;
+            subtype = Some(name);
+            at = name.end;
         }
         loop {
             at = skip_blank(bytes, at);
             if at_end(bytes, at) {
-                return Some(simple);
+                break;
             }
             if bytes.get(at) != Some(&b';') {
                 return None;
             }
             at = skip_blank(bytes, at + 1);
             if at_end(bytes, at) {
-                return Some(simple);
+                break;
             }
             let name = name_token(bytes, at)?;
             at = skip_space(bytes, name.end);
@@ -297,30 +296,38 @@ impl Kernel {
                 at = end;
                 Some(value)
             };
-            *simple.params.get_mut(simple.len)? = SimpleParam { name, value };
-            simple.len += 1;
+            *params.get_mut(len)? = SimpleParam { name, value };
+            len += 1;
         }
+        Some(Simple {
+            ctype,
+            subtype,
+            params: params.get(..len)?,
+        })
     }
 }
 
 impl FieldCtx<'_> {
     fn parse_simple_content_type(&mut self, value: Range<usize>) -> Option<Value> {
         let base = value.start;
-        let simple = self.kernel().simple_content_type(self.src().get(value)?)?;
+        let mut params = [SimpleParam::default(); MAX_SIMPLE_PARAMS];
+        let simple = self
+            .kernel()
+            .simple_content_type(self.src().get(value)?, &mut params)?;
         let lowercase = |ctx: &mut FieldCtx<'_>, token: Token| {
             ctx.lowercase_scanned(base + token.start..base + token.end, token.upper)
         };
         let ctype = lowercase(self, simple.ctype);
         let subtype = simple.subtype.map(|subtype| lowercase(self, subtype));
-        let params = self.params_mark();
-        for param in simple.params.get(..simple.len).unwrap_or_default() {
+        let mark = self.params_mark();
+        for param in simple.params {
             let name = lowercase(self, param.name);
             if let Some((start, end)) = param.value {
                 let value = self.borrow(base + start..base + end);
                 self.push_param(name, value);
             }
         }
-        Some(self.content_type(ctype, subtype, params))
+        Some(self.content_type(ctype, subtype, mark))
     }
 
     pub(crate) fn parse_content_type(&mut self, value: Range<usize>) -> Value {

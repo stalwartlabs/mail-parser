@@ -21,7 +21,7 @@ Besides the MIME tree, every message comes with the three body lists of [RFC 862
     - Base64 and quoted-printable are decoded by the SIMD codecs of [encodify](https://github.com/stalwartlabs/encodify)
     - UTF-8 is validated by [simdutf8](https://crates.io/crates/simdutf8)
     - Header names, charset labels and HTML entities are looked up with perfect hashing through [hashify](https://crates.io/crates/hashify).
-- **Lazy decoding**: Nothing is transfer-decoded or converted from its character set during the parse; a message whose attachments are never read never pays for decoding them.
+- **Lazy decoding**: Nothing is transfer-decoded or converted from its character set during the parse; a message whose attachments are never read never pays for decoding them. `Received` fields are parsed when they are first read.
 - **Zero-copy**: Practically all strings returned by this library are references to the input raw message.
 - **Battle-tested** with millions of real-world e-mail messages dating from 1995 until today. 
 - Every function in the library has been [fuzzed](#testing-fuzzing--benchmarking) and thoroughly [tested with MIRI](#testing-fuzzing--benchmarking).

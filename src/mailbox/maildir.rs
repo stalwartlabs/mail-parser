@@ -7,7 +7,8 @@
 //! Maildir and Maildir++ folders.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -198,24 +199,20 @@ impl Iterator for MessageIterator {
                 None => return None,
             };
             let path = entry.path();
-            if path.is_file()
-                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            if let Some(name) = path.file_name().and_then(|name| name.to_str())
                 && !name.starts_with('.')
+                && let Ok(metadata) = fs::metadata(&path)
+                && metadata.is_file()
             {
-                let internal_date =
-                    match fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .and_then(|d| {
-                            d.duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .map_err(|e| {
-                                    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                                })
-                        }) {
-                        Ok(metadata) => metadata,
-                        Err(err) => return Some(Err(err)),
-                    };
-                let contents = match fs::read(&path) {
+                let internal_date = match metadata.modified().and_then(|d| {
+                    d.duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+                }) {
+                    Ok(internal_date) => internal_date,
+                    Err(err) => return Some(Err(err)),
+                };
+                let contents = match read(&path, metadata.len()) {
                     Ok(contents) => contents,
                     Err(err) => return Some(Err(err)),
                 };
@@ -241,11 +238,20 @@ impl Iterator for MessageIterator {
                     contents,
                     internal_date,
                     flags,
-                    path: path.to_path_buf(),
+                    path,
                 }));
             }
         }
     }
+}
+
+fn read(path: &Path, size: u64) -> io::Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    contents.try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))?;
+    fs::File::open(path)?
+        .take(u64::MAX)
+        .read_to_end(&mut contents)?;
+    Ok(contents)
 }
 
 impl Message {

@@ -90,6 +90,7 @@ impl PartialEq for AddressRun<'_> {
 impl Eq for AddressRun<'_> {}
 
 impl<'m> Resolver<'m> {
+    #[inline]
     fn mailbox(self, entry: &AddressEntry) -> Mailbox<'m> {
         Mailbox {
             name: self.opt(entry.name),

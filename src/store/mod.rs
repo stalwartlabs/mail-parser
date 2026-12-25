@@ -10,8 +10,13 @@ mod table;
 pub(crate) use str::{Str, validated_string};
 pub(crate) use table::{Blank, Table};
 
-use crate::{DateTime, Encoding, Greeting, Protocol, TlsVersion};
-use std::{fmt, net::IpAddr};
+use crate::{DateTime, Encoding, Greeting, Protocol, TlsVersion, fields::received};
+use std::{
+    fmt,
+    mem::{ManuallyDrop, needs_drop},
+    net::IpAddr,
+    sync::OnceLock,
+};
 
 pub(crate) const NONE: u32 = u32::MAX;
 const FIRST_TEXT_ITEMS: usize = 16;
@@ -218,7 +223,7 @@ pub(crate) enum Value {
     Address(Span),
     DateTime(DateTime),
     ContentType(u32),
-    Received(u32),
+    Received(ReceivedAt),
 }
 
 pub(crate) const OTHER_NAME: u16 = u16::MAX;
@@ -339,6 +344,16 @@ impl Default for ReceivedEntry {
     }
 }
 
+const _: () = assert!(!needs_drop::<Option<ReceivedEntry>>());
+
+pub(crate) type ReceivedSlot = ManuallyDrop<OnceLock<Option<ReceivedEntry>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReceivedAt {
+    pub(crate) slot: u32,
+    pub(crate) header: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Scratch {
     pub(crate) frames: Vec<crate::parser::Frame>,
@@ -346,6 +361,7 @@ pub(crate) struct Scratch {
     pub(crate) bytes: Vec<u8>,
     pub(crate) text: String,
     pub(crate) continuations: Vec<(Str, u32, Str)>,
+    pub(crate) received: u32,
 }
 
 impl Scratch {
@@ -355,6 +371,7 @@ impl Scratch {
         bytes: Vec::new(),
         text: String::new(),
         continuations: Vec::new(),
+        received: 0,
     };
 
     fn clear(&mut self) {
@@ -363,6 +380,7 @@ impl Scratch {
         self.bytes.clear();
         self.text.clear();
         self.continuations.clear();
+        self.received = 0;
     }
 }
 
@@ -382,7 +400,7 @@ pub(crate) struct MessageData {
     pub(crate) params: Table<ParamEntry, INLINE_PARAMS>,
     pub(crate) content_types: Table<ContentTypeEntry, INLINE_CONTENT_TYPES>,
     pub(crate) text_items: Table<Str, INLINE_TEXT_ITEMS>,
-    pub(crate) received: Vec<ReceivedEntry>,
+    pub(crate) received: Vec<ReceivedSlot>,
     pub(crate) strings: String,
     pub(crate) sources: Vec<SourceBuffer>,
     pub(crate) scratch: Scratch,
@@ -478,6 +496,20 @@ impl MessageData {
                 .get(index as usize)
                 .map_or(&[], |source| source.bytes.as_ref()),
         }
+    }
+
+    pub(crate) fn add_received_slots(&mut self) {
+        let slots = self.scratch.received as usize;
+        self.received.reserve_exact(slots);
+        self.received.resize_with(slots, ReceivedSlot::default);
+    }
+
+    pub(crate) fn parse_received(&self, src: &[u8], header: u32) -> Option<ReceivedEntry> {
+        let header = self.headers.get(header as usize)?;
+        received::parse_entry(
+            src,
+            header.offset_start as usize..header.offset_end as usize,
+        )
     }
 
     pub(crate) fn source_container(&self, source: u32) -> Option<PartId> {
@@ -637,6 +669,30 @@ mod tests {
         assert_eq!(buffers.data.capacity_bytes(), held);
         buffers.shrink_to(held - 1);
         assert_eq!(buffers.data.capacity_bytes(), 0);
+    }
+
+    // Reused buffers keep one counted slot per Received field, however often they are used.
+    #[test]
+    fn received_slots_of_reused_buffers() {
+        let raw = format!("{}\r\n", "Received: by a.example\r\n".repeat(20));
+        let parser = crate::MessageParser::new();
+        let mut buffers = MessageBuffers::new();
+        let mut slots = Vec::new();
+        for _ in 0..3 {
+            let message = parser
+                .parse_with(raw.as_bytes(), &mut buffers)
+                .expect("parses");
+            buffers = message.into_buffers();
+            slots.push(buffers.data.received.capacity());
+        }
+        assert!(slots[0] >= 20);
+        assert_eq!(slots, [slots[0]; 3]);
+        let held = buffers.data.capacity_bytes();
+        buffers.data.received = Vec::new();
+        assert_eq!(
+            held - buffers.data.capacity_bytes(),
+            slots[0] * size_of::<super::ReceivedSlot>()
+        );
     }
 
     #[test]

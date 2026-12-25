@@ -6,7 +6,7 @@
 
 use super::{builder::Builder, delimiter::Delimiter};
 use crate::{
-    Encoding, HeaderForm,
+    Encoding,
     fields::{self, FieldCtx},
     header_name::{self, HeaderId},
     scan::swar::{self, WORD},
@@ -15,7 +15,6 @@ use crate::{
 use memchr::memchr2;
 use std::ops::Range;
 
-const KEY_LEN: usize = 64;
 const FIRST_NON_BLANK: u8 = 0x21;
 const CONTENT_TYPE: u16 = HeaderId::ContentType as u16;
 const CONTENT_DISPOSITION: u16 = HeaderId::ContentDisposition as u16;
@@ -94,10 +93,11 @@ struct FieldName {
     id: Option<u16>,
 }
 
-fn field_name(field: &[u8]) -> Result<FieldName, usize> {
-    match simple_name(field) {
+fn field_name(src: &[u8], field: Range<usize>) -> Result<FieldName, usize> {
+    match simple_name(src.get(field.start..).unwrap_or_default()) {
         Some(name) => Ok(name),
         None => {
+            let field = src.get(field).unwrap_or_default();
             let (name, colon) = split_name(field)?;
             Ok(FieldName {
                 id: header_name::lookup(field.get(name.clone()).unwrap_or_default()),
@@ -108,23 +108,34 @@ fn field_name(field: &[u8]) -> Result<FieldName, usize> {
     }
 }
 
-fn simple_name(field: &[u8]) -> Option<FieldName> {
-    let mut key = [0u8; KEY_LEN];
-    for (index, (bytes, out)) in field.chunks(WORD).zip(key.chunks_mut(WORD)).enumerate() {
-        let word = swar::load(bytes);
-        out.copy_from_slice(&swar::ascii_lowercase(word).to_le_bytes());
-        let stops = swar::equal_bytes(word, b':') | swar::bytes_below(word, FIRST_NON_BLANK);
-        if stops == 0 {
-            continue;
-        }
-        let colon = index * WORD + swar::first_byte(stops);
-        return (colon > 0 && field.get(colon) == Some(&b':')).then(|| FieldName {
-            name: 0..colon,
-            colon,
-            id: key.get(..colon).and_then(header_name::lookup_lowercase),
-        });
+fn simple_name(tail: &[u8]) -> Option<FieldName> {
+    let colon = name_stop(tail)?;
+    if colon == 0 || tail.get(colon) != Some(&b':') {
+        return None;
     }
-    None
+    let unused = WORD.saturating_sub(colon);
+    let used = u64::MAX >> (unused * 8);
+    let first = swar::load(tail) & used;
+    let last = swar::load(tail.get(colon + unused - WORD..)?) & used;
+    Some(FieldName {
+        name: 0..colon,
+        colon,
+        id: header_name::lookup_words(tail.get(..colon)?, first, last),
+    })
+}
+
+fn name_stop(tail: &[u8]) -> Option<usize> {
+    let (pairs, _) = tail.as_chunks::<{ 2 * WORD }>();
+    pairs.iter().enumerate().find_map(|(index, pair)| {
+        let words = u128::from_le_bytes(*pair);
+        let stops = u128::from(name_stops(words as u64))
+            | u128::from(name_stops((words >> u64::BITS) as u64)) << u64::BITS;
+        (stops != 0).then(|| index * pair.len() + swar::first_byte(stops))
+    })
+}
+
+fn name_stops(word: u64) -> u64 {
+    swar::equal_bytes(word, b':') | swar::bytes_below(word, FIRST_NON_BLANK)
 }
 
 fn split_name(field: &[u8]) -> Result<(Range<usize>, usize), usize> {
@@ -158,7 +169,7 @@ fn folded_field(src: &[u8], mut line: usize, field_end: usize) -> Fold {
             Some(_) => {}
         }
         let field_start = line + skip;
-        match field_name(src.get(field_start..field_end).unwrap_or_default()) {
+        match field_name(src, field_start..field_end) {
             Ok(name) => return Fold::Field(field_start, name),
             Err(next_line) => line = field_start + next_line,
         }
@@ -218,8 +229,7 @@ impl Builder<'_, '_> {
                 .kernel
                 .field_end(src, field_start)
                 .map_or(src.len(), |newline| newline + 1);
-            let field = src.get(field_start..field_end).unwrap_or_default();
-            let (field_start, name) = match field_name(field) {
+            let (field_start, name) = match field_name(src, field_start..field_end) {
                 Ok(name) => (field_start, name),
                 Err(next_line) => match folded_field(src, field_start + next_line, field_end) {
                     Fold::Field(start, name) => (start, name),
@@ -286,33 +296,34 @@ impl Builder<'_, '_> {
                 self.data.push_text_item(text)
             }
         };
-        let parsed = match form {
-            HeaderForm::Ignore => Value::Empty,
-            form => form.parse_field(
-                &mut FieldCtx::with_kernel(src, self.data, self.kernel),
-                value.clone(),
-            ),
-        };
-        self.data.headers.push(HeaderEntry {
+        let header = HeaderEntry {
             offset_field: field_start as u32,
             offset_start: value.start as u32,
             offset_end: value.end as u32,
-            value: parsed,
+            value: Value::Empty,
             name: id.unwrap_or(OTHER_NAME),
             other_name,
-        });
-        let content_type = match parsed {
-            Value::ContentType(index) => index,
-            _ => NONE,
         };
+        form.parse_field(
+            &mut FieldCtx::with_kernel(src, self.data, self.kernel),
+            value.clone(),
+            header,
+        );
         match id {
-            Some(CONTENT_TYPE) => mime.content_type = content_type,
-            Some(CONTENT_DISPOSITION) => mime.disposition = content_type,
+            Some(CONTENT_TYPE) => mime.content_type = self.last_content_type(),
+            Some(CONTENT_DISPOSITION) => mime.disposition = self.last_content_type(),
             Some(CONTENT_TRANSFER_ENCODING) => {
                 mime.encoding =
                     Encoding::parse(src.get(value).unwrap_or_default()).unwrap_or_default();
             }
             _ => {}
+        }
+    }
+
+    fn last_content_type(&self) -> u32 {
+        match self.data.headers.last().map(|header| header.value) {
+            Some(Value::ContentType(index)) => index,
+            _ => NONE,
         }
     }
 }
@@ -332,7 +343,14 @@ mod tests {
     }
 
     fn fast(field: &[u8]) -> Slow {
-        field_name(field).map(|name| (name.name, name.colon, name.id))
+        let parse =
+            |src: &[u8], range| field_name(src, range).map(|name| (name.name, name.colon, name.id));
+        let alone = parse(field, 0..field.len());
+        if field.ends_with(b"\n") {
+            let src = [b"X: y\n", field, b"Subject: next field\n\nbody"].concat();
+            assert_eq!(parse(&src, 5..5 + field.len()), alone, "{field:?}");
+        }
+        alone
     }
 
     #[test]

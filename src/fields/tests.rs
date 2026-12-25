@@ -5,7 +5,11 @@
  */
 
 use super::{FieldCtx, HeaderForm, first_field};
-use crate::{DateTime, HeaderValue, store::MessageData, view::Resolver};
+use crate::{
+    DateTime, HeaderValue,
+    store::{HeaderEntry, MessageData, NONE, OTHER_NAME, Value},
+    view::Resolver,
+};
 use serde_json::{Value as Json, json};
 use std::path::PathBuf;
 
@@ -126,16 +130,25 @@ fn ignored_values() {
     assert!(HeaderForm::Ignore.parse(b" anything\n").value().is_empty());
 }
 
-fn stored(form: HeaderForm, input: &[u8]) -> (bool, Option<String>, Option<DateTime>) {
+fn stored(form: HeaderForm, input: &[u8]) -> MessageData {
     let range = first_field(input, 0..input.len());
     let mut data = MessageData::default();
-    let value = form.parse_field(&mut FieldCtx::new(input, &mut data), range);
-    let value = HeaderValue::new(Resolver::new(input, &data.strings), &data, value);
-    (
-        value.is_empty(),
-        value.as_text().map(str::to_string),
-        value.as_datetime(),
-    )
+    let header = HeaderEntry {
+        offset_field: 0,
+        offset_start: range.start as u32,
+        offset_end: range.end as u32,
+        value: Value::Empty,
+        name: OTHER_NAME,
+        other_name: NONE,
+    };
+    form.parse_field(&mut FieldCtx::new(input, &mut data), range, header);
+    data.add_received_slots();
+    data
+}
+
+fn stored_value<'m>(data: &'m MessageData, input: &'m [u8]) -> HeaderValue<'m> {
+    let value = data.headers.first().expect("header").value;
+    HeaderValue::new(Resolver::new(input, &data.strings), data, value)
 }
 
 #[test]
@@ -144,6 +157,9 @@ fn standalone_values_match_the_store_path() {
         "date.json",
         "unstructured.json",
         "address.json",
+        "content_type.json",
+        "id.json",
+        "list.json",
         "received.json",
     ]
     .iter()
@@ -173,18 +189,17 @@ fn standalone_values_match_the_store_path() {
         for form in [
             HeaderForm::Raw,
             HeaderForm::Text,
+            HeaderForm::Addresses,
+            HeaderForm::MessageIds,
+            HeaderForm::CommaList,
             HeaderForm::Date,
+            HeaderForm::ContentType,
+            HeaderForm::Received,
             HeaderForm::Ignore,
         ] {
-            let parsed = form.parse(input);
-            let value = parsed.value();
             assert_eq!(
-                (
-                    value.is_empty(),
-                    value.as_text().map(str::to_string),
-                    value.as_datetime()
-                ),
-                stored(form, input),
+                form.parse(input).value(),
+                stored_value(&stored(form, input), input),
                 "{form:?} {:?}",
                 String::from_utf8_lossy(input)
             );
@@ -192,7 +207,7 @@ fn standalone_values_match_the_store_path() {
         let text = String::from_utf8_lossy(input);
         assert_eq!(
             DateTime::parse_rfc822(&text),
-            stored(HeaderForm::Date, text.as_bytes()).2,
+            stored_value(&stored(HeaderForm::Date, text.as_bytes()), text.as_bytes()).as_datetime(),
             "{text:?}"
         );
     }
