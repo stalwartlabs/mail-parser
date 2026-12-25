@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-25
+
+### Fixed
+- The date of a `Received` field without seconds, which RFC 5322 allows, took its zone as the seconds: `10:20 +0100` gave 100 seconds and no offset, and `10:20 -0800` and `10:20 EST` gave no date. The seconds are now 0 and the zone is read, also after a comment as in `10:20 (CET) +0100`. A time without seconds and without a zone still gives no date.
+- An IPv6 address that ends with an IPv4 address was only read in `Received` fields if it started with `::ffff:`, so `from a ([IPv6:64:ff9b::192.0.2.33])` had no `from_ip`. Any prefix is now accepted.
+
 ## [1.1.0] - 2026-12-25
 
 ### Changed

@@ -465,22 +465,9 @@ impl Token {
             ipv4(text).map(IpAddr::V4)
         } else {
             if self.colons < 2
-                || self.mask & (ALPHA | AT | OTHER | UNDERSCORE | PLUS | MINUS | UTF) != 0
+                || self.mask & HEX_DIGIT == 0
+                || self.mask & !(HEX_DIGIT | COLON | DOT) != 0
             {
-                return None;
-            }
-            let count = |class_bits: u16| {
-                text.iter()
-                    .filter(|&&byte| class(byte) & class_bits != 0)
-                    .count()
-            };
-            let (hex, digits) = (count(HEX), count(DIGIT));
-            let shaped = if self.mask & DOT == 0 {
-                (1..=32).contains(&hex) || (1..=32).contains(&digits)
-            } else {
-                self.colons == 3 && hex == 4 && count(DOT) == 3 && (4..=12).contains(&digits)
-            };
-            if !shaped {
                 return None;
             }
             std::str::from_utf8(text)
@@ -734,9 +721,11 @@ impl<'a> Tokenizer<'a> {
         let hour = digits(cursor.token(), 2)?;
         cursor.byte(b':').then_some(())?;
         let minute = digits(cursor.token(), 2)?;
-        cursor.byte(b':').then_some(())?;
-        let second = digits(cursor.token(), 2)?;
-        let zone = zone_offset(cursor.token())?;
+        let (second, zone) = if cursor.byte(b':') {
+            (digits(cursor.token(), 2)?, zone_offset(cursor.token())?)
+        } else {
+            (0, cursor.zone()?)
+        };
         self.pos = self.bytes.len() - cursor.rest.len();
         Some([day, i64::from(month), year, hour, minute, second, zone])
     }
@@ -825,6 +814,31 @@ impl<'a> Cursor<'a> {
             _ => false,
         }
     }
+
+    fn zone(&self) -> Option<i64> {
+        let mut cursor = Cursor { rest: self.rest };
+        while cursor.byte(b'(') {
+            let comment = cursor
+                .rest
+                .iter()
+                .position(|byte| matches!(byte, b'(' | b')' | b'\\' | b';'))
+                .unwrap_or(cursor.rest.len());
+            cursor.rest = cursor.rest.get(comment..).unwrap_or_default();
+            cursor.byte(b')').then_some(())?;
+        }
+        let zone = cursor.token();
+        let is_zone = zone
+            .first()
+            .is_some_and(|&byte| class(byte) & (LETTER | PLUS | MINUS) != 0)
+            && !is_day_name(zone)
+            && !hashify::set_ignore_case!(zone, "am", "pm", "a.m.", "p.m.")
+            && !matches!(Kind::keyword(zone), Kind::Month(_));
+        is_zone.then(|| {
+            zone_offset(zone)
+                .or_else(|| named_zone(zone))
+                .unwrap_or(UNSET)
+        })
+    }
 }
 
 fn is_day_name(token: &[u8]) -> bool {
@@ -847,6 +861,13 @@ fn zone_offset(token: &[u8]) -> Option<i64> {
     match sign {
         b'+' => Some(value),
         b'-' => Some(-value),
+        _ => None,
+    }
+}
+
+fn named_zone(token: &[u8]) -> Option<i64> {
+    match date::obs_zone(*token.as_array()?) {
+        hours @ ..0 => Some(i64::from(100 * hours)),
         _ => None,
     }
 }
@@ -1021,7 +1042,10 @@ impl<'a> Grammar<'a> {
             Kind::Semicolon => {
                 self.state = State::Date;
                 if let Some(parts) = self.tokens.canonical_date() {
-                    parts.into_iter().for_each(|part| self.date.push(part));
+                    parts
+                        .into_iter()
+                        .take_while(|&part| part != UNSET)
+                        .for_each(|part| self.date.push(part));
                 }
             }
             Kind::Id if !in_comment => self.clause(Expect::Id, State::Other),
@@ -1078,10 +1102,9 @@ impl<'a> Grammar<'a> {
                 }
                 if !in_comment
                     && self.date.len == ZONE_PART
-                    && let Some(&key) = token.text(self.bytes).as_array()
-                    && let hours @ ..0 = date::obs_zone(key)
+                    && let Some(zone) = named_zone(token.text(self.bytes))
                 {
-                    self.date.push(i64::from(100 * hours));
+                    self.date.push(zone);
                     return;
                 }
             }
@@ -1386,6 +1409,70 @@ mod tests {
                     "{year}"
                 );
             }
+        }
+    }
+
+    // RFC 5322 section 3.3: the seconds are optional.
+    #[test]
+    fn times_without_seconds() {
+        for (time, expected) in [
+            ("10:20 +0100", "10:20:00+01:00"),
+            ("10:20 -0800", "10:20:00-08:00"),
+            ("10:20 -0800 (PST)", "10:20:00-08:00"),
+            ("10 : 20\r\n\t+0130", "10:20:00+01:30"),
+            ("10:20 (CET) +0100", "10:20:00+01:00"),
+            ("10:20 (a) (b) +0100", "10:20:00+01:00"),
+            ("10:20 (CET 5) +0100", "10:20:00+01:00"),
+            ("10:20 (Eastern 5) EST", "10:20:00-05:00"),
+            ("10:20 EST", "10:20:00-05:00"),
+            ("10:20 pdt", "10:20:00-07:00"),
+            ("10:20 GMT", "10:20:00Z"),
+            ("10:20 UT", "10:20:00Z"),
+            ("10:20 CET +0100", "10:20:00+01:00"),
+            ("10:20 (c) :30 +0100", "10:20:30+01:00"),
+            ("10:20 30 +0100", "10:20:30+01:00"),
+            ("10:20:30", "10:20:30Z"),
+            ("10:20:30 EST", "10:20:30-05:00"),
+        ] {
+            for day in ["Thu, 24 Dec 2026", "24 Dec 26"] {
+                assert_eq!(
+                    date(&format!("{day} {time}")),
+                    Some(format!("2026-12-24T{expected}")),
+                    "{day} {time:?}"
+                );
+            }
+        }
+        for time in ["10:20", "10:20 PM", "10:20 am", "10:20 p.m.", "10:20 A.M."] {
+            assert_eq!(date(&format!("Thu, 24 Dec 2026 {time}")), None, "{time}");
+        }
+        assert_eq!(date("Thu Dec 24 10:20:30 EST 2026"), None);
+        assert_eq!(date("Thu, 24 Dec 2026 l0:20:30 +1000"), None);
+        assert_eq!(date("Thu, 24 Dec 2026 10:20 Thu, 300 Dec"), None);
+    }
+
+    // RFC 4291 section 2.2: an IPv6 address may end with an IPv4 address.
+    #[test]
+    fn ipv6_with_embedded_ipv4() {
+        for (text, expected) in [
+            ("64:ff9b::192.0.2.33", Some("64:ff9b::c000:221")),
+            ("::ffff:192.0.2.33", Some("::ffff:192.0.2.33")),
+            ("::192.0.2.33", Some("::c000:221")),
+            ("1:2:3:4:5:6:192.0.2.33", Some("1:2:3:4:5:6:c000:221")),
+            ("2001:DB8::5:192.0.2.33", Some("2001:db8::5:c000:221")),
+            ("1:2:3:4:5:192.0.2.33", None),
+            ("64:ff9b::192.0.2", None),
+            ("64:ff9b::192.0.2.256", None),
+            ("::", None),
+        ] {
+            let header = format!("from a ([IPv6:{text}]) by [IPv6:{text}]\n");
+            let parsed = HeaderForm::Received.parse(header.as_bytes());
+            let value = parsed.value();
+            let from_ip = value.as_received().and_then(|received| received.from_ip());
+            assert_eq!(
+                from_ip.map(|ip| ip.to_string()).as_deref(),
+                expected,
+                "{text}"
+            );
         }
     }
 
