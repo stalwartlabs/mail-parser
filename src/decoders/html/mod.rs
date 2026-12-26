@@ -104,12 +104,25 @@ fn numeric_reference(code: u32) -> char {
         .unwrap_or(REPLACEMENT_CHARACTER)
 }
 
+/// The code point of a numeric reference's digits. Values past `u32::MAX`
+/// saturate, so they become U+FFFD like any other out-of-range reference,
+/// and anything but digits (a sign, no digits at all) is not a reference.
+fn numeric_code(digits: &str, radix: u32) -> Option<u32> {
+    if digits.is_empty() {
+        return None;
+    }
+    digits.chars().try_fold(0u32, |code, ch| {
+        let digit = ch.to_digit(radix)?;
+        Some(code.saturating_mul(radix).saturating_add(digit))
+    })
+}
+
 fn decode_entity(token: &str) -> Option<char> {
     let entity = token.strip_prefix('&')?.strip_suffix(';')?;
     let code = match entity.strip_prefix('#') {
         Some(number) => match number.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-            None => number.parse::<u32>().ok()?,
+            Some(hex) => numeric_code(hex, 16)?,
+            None => numeric_code(number, 10)?,
         },
         None => entities::lookup(entity.as_bytes()).copied()?,
     };
@@ -171,6 +184,30 @@ mod tests {
             let mut result = String::new();
             add_html_token(&mut result, format!("&#{byte};").as_bytes(), false);
             assert_eq!(result, expected, "{byte}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_numeric_references_are_replaced() {
+        for (input, expected) in [
+            ("&#4294967296;", "\u{fffd}"),
+            ("&#99999999999999999999999;", "\u{fffd}"),
+            ("&#x100000000;", "\u{fffd}"),
+            ("&#xFFFFFFFFFFFFFFFFFFFF;", "\u{fffd}"),
+        ] {
+            assert_eq!(html_to_text(input), expected, "{input:?}");
+            let mut result = String::new();
+            add_html_token(&mut result, input.as_bytes(), false);
+            assert_eq!(result, expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn signed_numeric_references_are_not_decoded() {
+        for input in ["&#+65;", "&#x+41;", "&#x;", "&#;", "&#-1;"] {
+            let mut result = String::new();
+            add_html_token(&mut result, input.as_bytes(), false);
+            assert_eq!(result, input, "{input:?}");
         }
     }
 
