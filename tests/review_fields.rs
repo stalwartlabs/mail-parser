@@ -98,6 +98,36 @@ fn rfc2231_distinct_sections_and_languages_are_linear() {
     }
 }
 
+// Text with many glued encoded words is scanned once, whether the words are decoded or not
+#[test]
+fn glued_encoded_words_are_linear() {
+    const WORDS: usize = 30_000;
+    for (label, unit, end, address, decoded) in [
+        (
+            "undecodable last word",
+            "=?utf-8?q?w?=",
+            "=?utf-8?b?!?= <a@b>",
+            Some("a@b"),
+            false,
+        ),
+        ("no angle bracket", "A=?utf-8?q?w?= ", "A", None, false),
+        (
+            "decoded words",
+            "A=?utf-8?q?w?= ",
+            "<a@b>",
+            Some("a@b"),
+            true,
+        ),
+    ] {
+        let raw = format!("From: A{}{end}\n\nbody\n", unit.repeat(WORDS));
+        let message = parse_within_budget(label, raw.as_bytes());
+        let from = message.from().and_then(|from| from.first()).expect("from");
+        assert_eq!(from.address(), address, "{label}");
+        let name = from.name().expect("name");
+        assert_eq!(name.contains("=?"), !decoded, "{label}");
+    }
+}
+
 #[test]
 fn empty_text_and_raw_fields_are_empty_strings() {
     for name in [

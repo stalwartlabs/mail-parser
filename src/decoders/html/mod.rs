@@ -17,9 +17,11 @@ use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
 pub use meta::strip_charset_meta;
 pub(crate) use text::html_to_text_prefix;
 
+const BEYOND_UNICODE: u32 = 0x11_0000;
 const HTML_PREFIX: &str = "<html><body>";
 const HTML_SUFFIX: &str = "</body></html>";
 const LINE_BREAK: &str = "<br/>";
+const UNCHECKED_DIGITS: usize = 7;
 const C1_REFERENCES: [char; 32] = [
     '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
     '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}', '\u{8f}',
@@ -104,12 +106,27 @@ fn numeric_reference(code: u32) -> char {
         .unwrap_or(REPLACEMENT_CHARACTER)
 }
 
+fn numeric_code<const RADIX: u32>(digits: &str) -> Option<u32> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut code = 0;
+    let mut digits = digits.bytes();
+    for byte in digits.by_ref().take(UNCHECKED_DIGITS) {
+        code = code * RADIX + char::from(byte).to_digit(RADIX)?;
+    }
+    for byte in digits {
+        code = (code * RADIX + char::from(byte).to_digit(RADIX)?).min(BEYOND_UNICODE);
+    }
+    Some(code)
+}
+
 fn decode_entity(token: &str) -> Option<char> {
     let entity = token.strip_prefix('&')?.strip_suffix(';')?;
     let code = match entity.strip_prefix('#') {
         Some(number) => match number.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-            None => number.parse::<u32>().ok()?,
+            Some(hex) => numeric_code::<16>(hex)?,
+            None => numeric_code::<10>(number)?,
         },
         None => entities::lookup(entity.as_bytes()).copied()?,
     };
@@ -118,7 +135,10 @@ fn decode_entity(token: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_html_token, html_to_text, strip_charset_meta, text_to_html};
+    use super::{
+        add_html_token, decode_entity, html_to_text, numeric_reference, strip_charset_meta,
+        text_to_html,
+    };
     use crate::{Charset, fields::tests::load_text_pairs};
     use std::borrow::Cow;
 
@@ -171,6 +191,64 @@ mod tests {
             let mut result = String::new();
             add_html_token(&mut result, format!("&#{byte};").as_bytes(), false);
             assert_eq!(result, expected, "{byte}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_numeric_references_are_replaced() {
+        for (input, expected) in [
+            ("&#4294967296;", "\u{fffd}"),
+            ("&#99999999999999999999999;", "\u{fffd}"),
+            ("&#x100000000;", "\u{fffd}"),
+            ("&#xFFFFFFFFFFFFFFFFFFFF;", "\u{fffd}"),
+        ] {
+            assert_eq!(html_to_text(input), expected, "{input:?}");
+            let mut result = String::new();
+            add_html_token(&mut result, input.as_bytes(), false);
+            assert_eq!(result, expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn signed_numeric_references_are_not_decoded() {
+        for input in ["&#+65;", "&#x+41;", "&#x;", "&#;", "&#-1;"] {
+            let mut result = String::new();
+            add_html_token(&mut result, input.as_bytes(), false);
+            assert_eq!(result, input, "{input:?}");
+        }
+    }
+
+    // Numeric references of every length agree with a saturating digit-by-digit fold
+    #[test]
+    fn numeric_codes_match_reference() {
+        const DIGITS: &[u8] = b"0000123456789abcdefABCDEFg+- ";
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        for round in 0..400_000 {
+            let (radix, prefix, pool) = match round % 4 {
+                0 => (10, "&#", 13),
+                1 => (16, "&#x", 25),
+                2 => (10, "&#", DIGITS.len()),
+                _ => (16, "&#X", DIGITS.len()),
+            };
+            let digits: String = (0..next(14))
+                .filter_map(|_| DIGITS.get(next(pool)).copied().map(char::from))
+                .collect();
+            let expected = digits
+                .chars()
+                .try_fold(0u32, |code, ch| {
+                    let digit = ch.to_digit(radix)?;
+                    Some(code.saturating_mul(radix).saturating_add(digit))
+                })
+                .filter(|_| !digits.is_empty())
+                .map(numeric_reference);
+            let token = format!("{prefix}{digits};");
+            assert_eq!(decode_entity(&token), expected, "{token:?}");
         }
     }
 

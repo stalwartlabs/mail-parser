@@ -48,6 +48,21 @@ struct Parser {
     apostrophes: u8,
 }
 
+fn is_line_break(byte: &u8) -> bool {
+    matches!(byte, b'\r' | b'\n')
+}
+
+#[cold]
+#[inline(never)]
+fn push_unfolded(out: &mut String, bytes: &[u8]) {
+    let mut rest = bytes;
+    while let Some(at) = rest.iter().position(is_line_break) {
+        push_lossy(out, rest.get(..at).unwrap_or_default());
+        rest = rest.get(at + 1..).unwrap_or_default();
+    }
+    push_lossy(out, rest);
+}
+
 fn percent_decode_append(bytes: &[u8], out: &mut Vec<u8>) -> bool {
     match hex::PERCENT.decode_append(bytes, out) {
         Ok(_) => true,
@@ -337,9 +352,11 @@ impl FieldCtx<'_> {
         }
     }
 
+    #[inline(never)]
     fn parse_content_type_state_machine(&mut self, value: Range<usize>) -> Value {
         let src = self.src();
-        let end = value.end.min(src.len());
+        let src = src.get(..value.end).unwrap_or(src);
+        let end = src.len();
         let mut parser = Parser {
             state: State::Type,
             outer_state: State::Type,
@@ -366,19 +383,19 @@ impl FieldCtx<'_> {
         };
 
         let mut pos = value.start;
-        while let Some(&ch) = src.get(pos).filter(|_| pos < end) {
+        while let Some(&ch) = src.get(pos) {
             let index = pos;
             pos += 1;
             match ch {
                 b' ' | b'\t' => {
                     parser.is_token_start = true;
                     if parser.state == State::AttributeQuotedValue {
-                        parser.extend_token(index);
+                        parser.extend_token(index, pos);
                     }
                     continue;
                 }
                 b'\n' => {
-                    let next_is_space = pos < end && matches!(src.get(pos), Some(b' ' | b'\t'));
+                    let next_is_space = matches!(src.get(pos), Some(b' ' | b'\t'));
                     match parser.state {
                         State::Type | State::AttributeName | State::SubType => {
                             parser.add_attribute(self);
@@ -399,7 +416,7 @@ impl FieldCtx<'_> {
                             }
                             parser.add_value(self);
                         }
-                        State::Comment => (),
+                        State::Comment => parser.remove_crlf |= parser.token.is_some(),
                     }
                     if next_is_space {
                         if parser.state == State::Type {
@@ -544,13 +561,19 @@ impl FieldCtx<'_> {
                     }
                     continue;
                 }
-                b'\r' => continue,
+                b'\r' => {
+                    if parser.token.is_some() && src.get(pos) != Some(&b'\n') {
+                        parser.remove_crlf = true;
+                    }
+                    continue;
+                }
                 _ => (),
             }
 
             parser.is_escaped = false;
             parser.is_token_start = false;
-            parser.extend_token(index);
+            (pos, _) = run_of(src, pos, NAME);
+            parser.extend_token(index, pos);
         }
 
         match parser.state {
@@ -574,10 +597,10 @@ impl Parser {
         self.token.is_none() && !self.has_values
     }
 
-    fn extend_token(&mut self, index: usize) {
+    fn extend_token(&mut self, from: usize, to: usize) {
         match &mut self.token {
-            Some((_, end)) => *end = index + 1,
-            None => self.token = Some((index, index + 1)),
+            Some((_, end)) => *end = to,
+            None => self.token = Some((from, to)),
         }
     }
 
@@ -585,7 +608,12 @@ impl Parser {
         let Some((start, end)) = self.token else {
             return false;
         };
-        let attribute = ctx.lowercase(start..end);
+        let attribute = if self.remove_crlf {
+            self.remove_crlf = false;
+            ctx.lowercase_unfolded(start..end)
+        } else {
+            ctx.lowercase(start..end)
+        };
         match self.state {
             State::AttributeName => self.attr_name = Some(attribute),
             State::Type => self.c_type = Some(attribute),
@@ -601,7 +629,13 @@ impl Parser {
         let Some((start, end)) = self.token else {
             return;
         };
-        let part = ctx.borrow(start..end);
+        let part = if self.remove_crlf {
+            self.remove_crlf = false;
+            let bytes = ctx.bytes(start..end);
+            ctx.push_with(|pool| push_unfolded(pool, bytes))
+        } else {
+            ctx.borrow(start..end)
+        };
         if self.attr_charset.is_none() {
             self.attr_charset = Some(part);
         } else if self.take_budget() {
@@ -637,7 +671,12 @@ impl Parser {
             Some(backslash) if in_quote => backslash,
             _ => end,
         };
-        push_lossy(&mut self.values, ctx.bytes(start..end));
+        if self.remove_crlf {
+            self.remove_crlf = false;
+            push_unfolded(&mut self.values, ctx.bytes(start..end));
+        } else {
+            push_lossy(&mut self.values, ctx.bytes(start..end));
+        }
         if !in_quote {
             self.values.push(' ');
         }
@@ -660,6 +699,7 @@ impl Parser {
 
     fn add_value(&mut self, ctx: &mut FieldCtx<'_>) {
         let Some(attr_name) = self.attr_name else {
+            self.remove_crlf |= self.token.is_some();
             return;
         };
         if self.is_value_start() {
@@ -788,6 +828,22 @@ impl Parser {
 }
 
 impl FieldCtx<'_> {
+    #[cold]
+    #[inline(never)]
+    fn lowercase_unfolded(&mut self, range: Range<usize>) -> Str {
+        let mut name = self.take_bytes_scratch();
+        name.extend_from_slice(self.bytes(range));
+        for byte in &mut name {
+            if is_line_break(byte) {
+                *byte = b' ';
+            }
+        }
+        name.make_ascii_lowercase();
+        let text = self.push_lossy(&name);
+        self.put_bytes_scratch(name);
+        text
+    }
+
     fn record_continuation(&mut self, name: Str, key: Key, value: Str) {
         self.data.scratch.continuations.push((name, key.0, value));
     }
@@ -971,6 +1027,18 @@ mod tests {
         let mut slow = MessageData::default();
         let expected =
             FieldCtx::new(input, &mut slow).parse_content_type_state_machine(0..input.len());
+        if !input.windows(2).any(|pair| pair == b"=?") && !input.contains(&b'%') {
+            let breaks = |text: &str| text.contains(['\r', '\n']);
+            let has_break =
+                resolve(&slow, input, expected).is_some_and(|(ctype, subtype, params)| {
+                    breaks(&ctype)
+                        || subtype.is_some_and(|subtype| breaks(&subtype))
+                        || params
+                            .iter()
+                            .any(|(name, value)| breaks(name) || breaks(value))
+                });
+            assert!(!has_break, "{:?}", String::from_utf8_lossy(input));
+        }
         let mut accepted = false;
         for kernel in Kernel::available() {
             let mut fast = MessageData::default();
@@ -997,6 +1065,97 @@ mod tests {
             );
         }
         accepted
+    }
+
+    fn parsed(value: &str) -> Parsed {
+        let mut data = MessageData::default();
+        let value = value.as_bytes();
+        let parsed = FieldCtx::new(value, &mut data).parse_content_type(0..value.len());
+        resolve(&data, value, parsed)
+    }
+
+    fn params(value: &str) -> Vec<(String, String)> {
+        parsed(value)
+            .map(|(_, _, params)| params)
+            .unwrap_or_default()
+    }
+
+    // A fold in a quoted value loses its line break also when an escape or an encoded word follows.
+    #[test]
+    fn folded_quoted_values_have_no_line_break() {
+        for (input, expected) in [
+            ("x=\"aa~bb\"", "aa bb"),
+            ("x=\"aa~b\\\"c\"", "aa b\"c"),
+            ("x=\"aa~b\\\\\"", "aa b\\"),
+            ("x=\"a\\\"b~c\\\"d~e\"", "a\"b c\"d e"),
+            ("x=\"aa~bb =?utf-8?q?c?=\"", "aa bb c"),
+            ("x=\"=?utf-8?q?a?=~=?utf-8?q?b?=\"", "ab"),
+            ("x*0=\"aa~b\\\"c\"; x*1=\"d~e\"", "aa b\"cd e"),
+            ("x*=\"utf-8''a~%41\"", "a A"),
+            ("x=\"(a~b\\)c\"", "(a b)c"),
+        ] {
+            let input = format!("attachment; {input}; y=\"z\"\r\n");
+            for fold in ["\r\n ", "\n ", "\r\r\n "] {
+                let input = input.replace('~', fold);
+                assert_eq!(
+                    params(&input),
+                    [("x", expected), ("y", "z")].map(|(k, v)| (k.to_string(), v.to_string())),
+                    "{input:?}"
+                );
+            }
+        }
+    }
+
+    // A line break in a name or a media type becomes white space, so it never makes a known name.
+    #[test]
+    fn line_breaks_never_reach_a_token() {
+        for (input, name, value) in [
+            ("a/b; x=\"a\rb\"\r\n", "x", "ab"),
+            ("a/b; x=\"a\rb\\\"c\"\r\n", "x", "ab\"c"),
+            ("a/b; x=a\rb\r\n", "x", "ab"),
+            ("a/b; Bound\rary=z\r\n", "bound ary", "z"),
+            ("a/b; (a\r\n b=c\r\n", "a   b", "c"),
+            ("a/b; x=(c)b\r\n y=z\r\n", "x", "b"),
+            ("a/b; x*=\"utf-8'e\r\n n'a\"\r\n", "x-language", "e n"),
+        ] {
+            assert_eq!(
+                params(input).first(),
+                Some(&(name.to_string(), value.to_string())),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            params("a/b; x=a(c)b\r\n y=z\r\n"),
+            [("x", "a"), ("b   y", "z")].map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        assert_eq!(
+            parsed("te\rxt/pl\rain\r\r\n"),
+            Some(("te xt".to_string(), Some("pl ain".to_string()), Vec::new()))
+        );
+    }
+
+    // White space of a fold around a boundary is not part of the delimiter (RFC 2046, section 5.1.1).
+    #[test]
+    fn folds_around_a_boundary_are_dropped() {
+        for boundary in ["~abc", "abc~", "~abc~"] {
+            for fold in ["\r\n ", "\r\n\t", "\n "] {
+                let message = format!(
+                    "Content-Type: multipart/mixed; boundary=\"{}\"\r\n\r\n--abc\r\n\r\nText\r\n--abc\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\r\nFile\r\n--abc--\r\n",
+                    boundary.replace('~', fold)
+                );
+                let parsed = MessageParser::new()
+                    .parse(message.as_bytes())
+                    .expect("message");
+                assert_eq!(parsed.parts().len(), 3, "{message:?}");
+                assert_eq!(
+                    parsed
+                        .parts()
+                        .last()
+                        .and_then(|part| part.attachment_name()),
+                    Some("a.txt")
+                );
+            }
+        }
     }
 
     #[test]

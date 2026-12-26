@@ -6,7 +6,7 @@
 
 use super::{FieldCtx, GroupMark, push_utf8_lossy};
 use crate::{
-    decoders::charsets,
+    decoders::charsets::{self, Charset},
     scan::{ByteSet, Kernel},
     store::{Str, Value},
 };
@@ -73,6 +73,17 @@ fn skip_space(bytes: &[u8], mut at: usize) -> usize {
     }
 }
 
+fn skip_blanks_and_folds(bytes: &[u8], mut at: usize) -> usize {
+    loop {
+        at += match bytes.get(at..) {
+            Some([b' ' | b'\t', ..]) => 1,
+            Some([b'\n', b' ' | b'\t', ..]) => 2,
+            Some([b'\r', b'\n', b' ' | b'\t', ..]) => 3,
+            _ => return at,
+        };
+    }
+}
+
 fn is_control(byte: u8) -> bool {
     (byte < 0x20 && byte != b'\t') || byte == 0x7f
 }
@@ -101,6 +112,10 @@ fn has_control_or_tab(bytes: &[u8]) -> bool {
         }
         _ => bytes.iter().any(|&byte| byte < b' ' || byte == 0x7f),
     }
+}
+
+fn ends_name_atom(byte: u8) -> bool {
+    byte != b'=' && STOPS[usize::from(byte)] & IN_NAME != 0
 }
 
 fn trimmed_len(bytes: &[u8]) -> usize {
@@ -337,6 +352,8 @@ struct Parser<'x> {
     address_quoted: bool,
     glued: bool,
     last_encoded: bool,
+    literal_until: usize,
+    angle_at: usize,
     name: Acc,
     mail: Acc,
     comment: Acc,
@@ -385,6 +402,8 @@ impl FieldCtx<'_> {
             address_quoted: false,
             glued: false,
             last_encoded: true,
+            literal_until: start,
+            angle_at: start,
             name: Acc::EMPTY,
             mail: Acc::EMPTY,
             comment: Acc::EMPTY,
@@ -528,6 +547,9 @@ impl<'x> Parser<'x> {
                         }
                     }
                 }
+                b'=' if !self.escaped
+                    && after.first() == Some(&b'?')
+                    && self.ends_token_at_glued_word(pos) => {}
                 b',' => {
                     self.add_token();
                     self.add_address(ctx);
@@ -716,6 +738,85 @@ impl<'x> Parser<'x> {
         self.token_start = true;
         self.escaped = false;
         self.last_encoded = false;
+    }
+
+    #[inline(never)]
+    fn ends_token_at_glued_word(&mut self, at: usize) -> bool {
+        if at < self.literal_until || self.state != State::Name || self.email || self.mail.count > 0
+        {
+            return false;
+        }
+        let atom_end = self.name_atom_end(at);
+        if !self.all_decodable_words(at, atom_end) {
+            self.literal_until = atom_end;
+            return false;
+        }
+        if atom_end > self.angle_at {
+            match self.angle_after_name(atom_end) {
+                Ok(angle) => self.angle_at = angle,
+                Err(stop) => {
+                    self.literal_until = stop;
+                    return false;
+                }
+            }
+        }
+        self.add_token();
+        self.token_start = true;
+        self.last_encoded = true;
+        true
+    }
+
+    fn name_atom_end(&self, from: usize) -> usize {
+        self.src
+            .get(from..self.end)
+            .and_then(|rest| rest.iter().position(|&byte| ends_name_atom(byte)))
+            .map_or(self.end, |len| from + len)
+    }
+
+    fn all_decodable_words(&mut self, start: usize, end: usize) -> bool {
+        let len = self.raw.len();
+        let mut rest = self.src.get(start..end).unwrap_or_default();
+        while let Some((word, consumed)) = EncodedWord::parse(rest) {
+            if !Charset::from_label(word.charset).is_some_and(Charset::is_supported)
+                || word.decode_append(&mut self.raw).is_err()
+            {
+                break;
+            }
+            rest = rest.get(consumed..).unwrap_or_default();
+        }
+        self.raw.truncate(len);
+        rest.is_empty()
+    }
+
+    fn angle_after_name(&self, from: usize) -> Result<usize, usize> {
+        let bytes = self.src.get(..self.end).unwrap_or_default();
+        let mut at = from;
+        loop {
+            at = skip_blanks_and_folds(bytes, at);
+            match bytes.get(at) {
+                Some(b'<') => {
+                    let has_address =
+                        bytes
+                            .get(skip_blanks_and_folds(bytes, at + 1))
+                            .is_some_and(|&byte| {
+                                !matches!(byte, b'>' | b'(' | b'=' | b'\\') && !is_control(byte)
+                            });
+                    return if has_address { Ok(at) } else { Err(at) };
+                }
+                Some(&byte) if !ends_name_atom(byte) => (),
+                _ => return Err(at),
+            }
+            let atom_end = self.name_atom_end(at);
+            while let Some(atom) = bytes.get(at..atom_end)
+                && atom.starts_with(b"=?")
+            {
+                match EncodedWord::parse(atom) {
+                    Some((_, consumed)) => at += consumed,
+                    None => return Err(at),
+                }
+            }
+            at = atom_end;
+        }
     }
 
     fn encoded_word(&mut self, at: usize) -> Option<usize> {
@@ -1037,6 +1138,162 @@ mod tests {
             assert_eq!(parse(&header), expected, "{header:?}");
             let crlf = header.replace("\r\n", "\n").replace('\n', "\r\n");
             assert_eq!(parse(&crlf), expected, "{crlf:?}");
+        }
+    }
+
+    // An encoded word at the end of an unquoted word of a display name is decoded
+    #[test]
+    fn encoded_words_glued_to_name_text() {
+        const SHOP: &str = "=?utf-8?B?5ZWG5bqX?=";
+        for (name, expected) in [
+            (format!("ABC{SHOP}"), "ABC\u{5546}\u{5e97}"),
+            (format!("My ABC{SHOP}"), "My ABC\u{5546}\u{5e97}"),
+            (format!("ABC{SHOP} DEF"), "ABC\u{5546}\u{5e97} DEF"),
+            (
+                format!("ABC{SHOP}{SHOP}"),
+                "ABC\u{5546}\u{5e97}\u{5546}\u{5e97}",
+            ),
+            (
+                format!("ABC{SHOP}\r\n {SHOP}"),
+                "ABC\u{5546}\u{5e97}\u{5546}\u{5e97}",
+            ),
+            (
+                format!("A{SHOP} B{SHOP}"),
+                "A\u{5546}\u{5e97} B\u{5546}\u{5e97}",
+            ),
+            (format!("\"Q\" A{SHOP}"), "Q A\u{5546}\u{5e97}"),
+            (format!("(c) A{SHOP}"), "A\u{5546}\u{5e97} (c)"),
+            (
+                "ABC=?utf-8?q?caf=C3?= =?UTF-8?q?=A9?=".into(),
+                "ABCcaf\u{e9}",
+            ),
+            ("ABC=?utf-8?q?=3Cx=40y=3E=2C?=".into(), "ABC<x@y>,"),
+            ("a=b=?utf-8?q?c?=".into(), "a=bc"),
+        ] {
+            for angle in [
+                "<n@example.org>",
+                " <n@example.org>",
+                "\r\n <n@example.org>",
+            ] {
+                let header = format!("{name}{angle}\r\n");
+                assert_eq!(
+                    parse(&header),
+                    json!([mailbox(Some(expected), Some("n@example.org"))]),
+                    "{header:?}"
+                );
+                let header = format!("a@b.example, g: x@y.example, {name}{angle};\r\n");
+                assert_eq!(
+                    parse(&header),
+                    json!([
+                        mailbox(None, Some("a@b.example")),
+                        {"group": {
+                            "name": "g",
+                            "mailboxes": [
+                                mailbox_json(None, Some("x@y.example")),
+                                mailbox_json(Some(expected), Some("n@example.org")),
+                            ],
+                        }},
+                    ]),
+                    "{header:?}"
+                );
+            }
+        }
+    }
+
+    // A multi-byte charset is decoded only when its tables are built in
+    #[test]
+    fn glued_encoded_word_in_a_multi_byte_charset() {
+        let expected = if cfg!(feature = "full_encoding") {
+            "ABC\u{5546}\u{5e97}"
+        } else {
+            "ABC=?iso-2022-jp?B?GyRCPiZFORsoQg==?="
+        };
+        assert_eq!(
+            parse("ABC=?iso-2022-jp?B?GyRCPiZFORsoQg==?= <notice@example.org>\r\n"),
+            json!([mailbox(Some(expected), Some("notice@example.org"))])
+        );
+    }
+
+    // Glued encoded words stay text outside of display names and when they are incomplete
+    #[test]
+    fn glued_encoded_words_that_stay_text() {
+        const ADDRESS: Option<&str> = Some("n@example.org");
+        for (header, expected) in [
+            (
+                "a=?utf-8?q?b?=@example.org",
+                mailbox(None, Some("a=?utf-8?q?b?=@example.org")),
+            ),
+            (
+                "<a=?utf-8?q?b?=@example.org>",
+                mailbox(None, Some("a=?utf-8?q?b?=@example.org")),
+            ),
+            ("A=?utf-8?q?b?=", mailbox(Some("A=?utf-8?q?b?="), None)),
+            ("A=?utf-8?q?b?= <>", mailbox(Some("A=?utf-8?q?b?="), None)),
+            (
+                "A=?utf-8?q?b?= (John)",
+                mailbox(Some("John"), Some("A=?utf-8?q?b?=")),
+            ),
+            (
+                "A=?utf-8?q?b?= <> (John)",
+                mailbox(Some("John"), Some("A=?utf-8?q?b?=")),
+            ),
+            (
+                "A=?utf-8?q?b?= (c) <n@example.org>",
+                mailbox(Some("A=?utf-8?q?b?= (c)"), ADDRESS),
+            ),
+            (
+                "n@example.org (A=?utf-8?q?b?=)",
+                mailbox(Some("A=?utf-8?q?b?="), ADDRESS),
+            ),
+            (
+                "\"A=?utf-8?q?b?=\" <n@example.org>",
+                mailbox(Some("A=?utf-8?q?b?="), ADDRESS),
+            ),
+            (
+                "a@b=?utf-8?q?c?= <n@example.org>",
+                mailbox(Some("a@b=?utf-8?q?c?="), ADDRESS),
+            ),
+            (
+                "<n@example.org> A=?utf-8?q?b?= <>",
+                mailbox(Some("A=?utf-8?q?b?="), ADDRESS),
+            ),
+            (
+                "<n@example> A=?utf-8?q?b?= <.org>",
+                mailbox(Some("A=?utf-8?q?b?="), Some("n@example.org")),
+            ),
+            (
+                "A=?utf-8?q?b?=C <n@example.org>",
+                mailbox(Some("A=?utf-8?q?b?=C"), ADDRESS),
+            ),
+            (
+                "A=?utf-8?q?b?= =?utf-8?q?c <n@example.org> ?= (John)",
+                mailbox(Some("A=?utf-8?q?b?= c <n@example.org>  (John)"), None),
+            ),
+            (
+                "A=?utf-8?q?b <n@example.org>",
+                mailbox(Some("A=?utf-8?q?b"), ADDRESS),
+            ),
+            (
+                "A=?utf-8?b?!?= <n@example.org>",
+                mailbox(Some("A=?utf-8?b?!?="), ADDRESS),
+            ),
+            (
+                "A=?x-none?q?b?= <n@example.org>",
+                mailbox(Some("A=?x-none?q?b?="), ADDRESS),
+            ),
+            (
+                "A=?utf-8?q?b?=: n@example.org;",
+                json!({"group": {
+                    "name": "A=?utf-8?q?b?=",
+                    "mailboxes": [mailbox_json(None, ADDRESS)],
+                }}),
+            ),
+        ] {
+            assert_eq!(
+                parse(&format!("{header}\r\n")),
+                json!([expected]),
+                "{header:?}"
+            );
         }
     }
 

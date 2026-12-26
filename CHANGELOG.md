@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-26
+
+### Fixed
+- A folded quoted parameter of `Content-Type` or `Content-Disposition` kept the line break in its value if a backslash or an encoded word followed later in the value: `filename="aa`, a fold and `b\"c"` gave `aa\r\n b"c`. The value is now `aa b"c`. The language of an RFC 2231 parameter could hold a line break in the same way.
+- A CR that is not part of a line break was kept in the value of a parameter, also in `boundary`. It is now removed.
+- The media type and the names of parameters could hold a line break or a CR in malformed fields. Each such character is now a space.
+- `html_to_text`, `add_html_token` and HTML previews left a numeric character reference above `4294967295` in the text and decoded one with a sign, such as `&#+65;`. As in the HTML standard, a number that is too large now gives U+FFFD, whatever its length, and a reference with a sign stays text (#178).
+- An encoded word directly after text in an unquoted display name was returned undecoded. `ABC=?utf-8?B?5ZWG5bqX?= <notice@example.org>` now has the name `ABC商店`, as `Subject` already gave. Addresses do not change, and such a word stays text if other text follows it directly, if its charset is unknown, or if it is in a comment, a quoted string or a name that is not followed by an address in angle brackets (#179).
+
 ## [1.1.1] - 2026-12-25
 
 ### Fixed
