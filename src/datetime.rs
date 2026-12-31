@@ -319,7 +319,17 @@ impl PartialOrd for DateTime {
 
 impl Ord for DateTime {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.to_timestamp().cmp(&other.to_timestamp())
+        // By instant first. Dates for the same instant written differently
+        // are not equal, so they must not compare as `Equal` either.
+        let fields = |d: &Self| {
+            (
+                (d.year, d.month, d.day, d.hour, d.minute, d.second),
+                (d.tz_before_gmt, d.tz_hour, d.tz_minute),
+            )
+        };
+        self.to_timestamp()
+            .cmp(&other.to_timestamp())
+            .then_with(|| fields(self).cmp(&fields(other)))
     }
 }
 
