@@ -5,7 +5,11 @@
  */
 
 use crate::fields::{date, first_field};
-use std::{cmp::Ordering, fmt};
+use std::{
+    cmp::Ordering,
+    fmt,
+    hash::{Hash, Hasher},
+};
 
 /// Three-letter day names, Sunday first, indexed by
 /// [`DateTime::day_of_week`].
@@ -19,7 +23,11 @@ const RFC822_LEN: usize = "Thu, 24 Dec 2026 10:20:30 +0100".len();
 const RFC3339_LEN: usize = "2026-12-24T10:20:30+01:00".len();
 
 /// An RFC 5322 date and time with its zone offset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+///
+/// Equality, ordering and hashing use the instant, as
+/// [`DateTime::to_timestamp`] returns it: `10:00Z` and `11:00+01:00` on the
+/// same day are equal. Compare the fields to tell zone offsets apart.
+#[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DateTime {
     /// Year, four digits.
@@ -311,6 +319,20 @@ fn two_digits(high: u8, low: u8) -> Option<u8> {
     (high.is_ascii_digit() && low.is_ascii_digit()).then(|| (high - b'0') * 10 + (low - b'0'))
 }
 
+impl PartialEq for DateTime {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_timestamp() == other.to_timestamp()
+    }
+}
+
+impl Eq for DateTime {}
+
+impl Hash for DateTime {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.to_timestamp().hash(state);
+    }
+}
+
 impl PartialOrd for DateTime {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -338,6 +360,10 @@ impl From<DateTime> for i64 {
 #[cfg(test)]
 mod tests {
     use super::DateTime;
+    use std::{
+        cmp::Ordering,
+        collections::{BTreeSet, HashSet},
+    };
 
     fn formatted(date: &DateTime) -> (String, String) {
         let sign = if date.tz_before_gmt && (date.tz_hour > 0 || date.tz_minute > 0) {
@@ -447,13 +473,18 @@ mod tests {
     #[test]
     fn rfc3339_lower_case_t_and_z() {
         // Lower-case "t" and "z" parse like the upper-case forms (RFC 3339 section 5.6).
-        let upper = DateTime::parse_rfc3339("2021-11-20T14:22:01Z").expect("valid");
         for input in [
             "2021-11-20t14:22:01Z",
             "2021-11-20T14:22:01z",
             "2021-11-20t14:22:01z",
         ] {
-            assert_eq!(DateTime::parse_rfc3339(input), Some(upper), "{input}");
+            assert_eq!(
+                DateTime::parse_rfc3339(input)
+                    .map(|d| d.to_rfc3339())
+                    .as_deref(),
+                Some("2021-11-20T14:22:01Z"),
+                "{input}"
+            );
         }
         // Lower-case "t" with an explicit offset.
         assert_eq!(
@@ -520,8 +551,10 @@ mod tests {
         // A JSCalendar LocalDateTime has no offset.
         for input in ["2021-11-20T14:22:01", "2021-11-20T14:22:01.25"] {
             assert_eq!(
-                DateTime::parse_rfc3339(input),
-                DateTime::parse_rfc3339("2021-11-20T14:22:01Z"),
+                DateTime::parse_rfc3339(input)
+                    .map(|d| d.to_rfc3339())
+                    .as_deref(),
+                Some("2021-11-20T14:22:01Z"),
                 "{input}"
             );
         }
@@ -544,6 +577,27 @@ mod tests {
             "2021-11-20T23:22:01+01:00"
         );
         assert_eq!(date.julian_day(), 2459539);
+    }
+
+    #[test]
+    fn equality_ordering_and_hash_agree() {
+        // One instant written with different offsets is one value.
+        let [utc, cet, west, negative_zero, later] = [
+            "2024-01-01T10:00:00Z",
+            "2024-01-01T11:00:00+01:00",
+            "2024-01-01T09:00:00-01:00",
+            "2024-01-01T10:00:00-00:00",
+            "2024-01-01T10:00:01Z",
+        ]
+        .map(|input| DateTime::parse_rfc3339(input).expect("valid"));
+        for same in [cet, west, negative_zero] {
+            assert_eq!(same, utc);
+            assert_eq!(same.cmp(&utc), Ordering::Equal);
+            assert!(same < later && same != later);
+        }
+        let dates = [utc, cet, west, negative_zero, later];
+        assert_eq!(BTreeSet::from(dates).len(), 2);
+        assert_eq!(HashSet::from(dates).len(), 2);
     }
 
     #[test]

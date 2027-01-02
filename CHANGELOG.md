@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] - Unreleased
+
+### Fixed
+- Two `DateTime` values for the same instant with different zone offsets, such as `10:00Z` and `11:00+01:00`, were not equal although `cmp` returned `Equal`, which the contract of `Ord` forbids. `==` and `Hash` now also use the instant, so these values are equal, and so are header values that differ only in this way. Ordering does not change. Compare the fields, or the output of `to_rfc3339`, to tell offsets apart (#180).
+
 ## [1.1.2] - 2026-12-26
 
 ### Fixed
